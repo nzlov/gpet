@@ -1,0 +1,907 @@
+package gtk4app
+
+/*
+#cgo pkg-config: gtk4 x11
+#include <gtk/gtk.h>
+#include <gdk/x11/gdkx.h>
+#include <X11/Xlib.h>
+#include <stdint.h>
+
+extern void gpetDraw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
+extern gboolean gpetTick(gpointer user_data);
+extern void gpetPrimaryReleased(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
+extern void gpetSecondaryPressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
+extern void gpetDragBegin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data);
+extern void gpetDragEnd(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
+extern gboolean gpetHostShutdown(GtkWindow *window, gpointer user_data);
+extern gboolean gpetSettingsClose(GtkWindow *window, gpointer user_data);
+extern void gpetButtonClicked(GtkButton *button, gpointer user_data);
+
+static void gpet_install_css() {
+	const char *css =
+		".gpet-transparent, .gpet-transparent * {"
+		"  background: transparent;"
+		"  box-shadow: none;"
+		"  border: none;"
+		"}"
+		".gpet-settings {"
+		"  background: #f6f8f5;"
+		"}"
+		".gpet-menu {"
+		"  background: rgba(250, 252, 249, 0.98);"
+		"  border: 1px solid rgba(36, 48, 43, 0.18);"
+		"  border-radius: 8px;"
+		"  padding: 6px;"
+		"}"
+		".gpet-card {"
+		"  background: #ffffff;"
+		"  border-radius: 10px;"
+		"  padding: 14px;"
+		"}";
+
+	GtkCssProvider *provider = gtk_css_provider_new();
+	gtk_css_provider_load_from_string(provider, css);
+	gtk_style_context_add_provider_for_display(
+		gdk_display_get_default(),
+		GTK_STYLE_PROVIDER(provider),
+		GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+	);
+	g_object_unref(provider);
+}
+
+static GtkWidget* gpet_window_new(GtkApplication *app, const char *title, int width, int height) {
+	GtkWidget *window = gtk_application_window_new(app);
+	gtk_window_set_title(GTK_WINDOW(window), title);
+	gtk_window_set_default_size(GTK_WINDOW(window), width, height);
+	gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+	gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+	gtk_widget_add_css_class(window, "gpet-transparent");
+	return window;
+}
+
+static GtkWidget* gpet_settings_window_new(GtkApplication *app) {
+	GtkWidget *window = gtk_application_window_new(app);
+	gtk_window_set_title(GTK_WINDOW(window), "gpet 设置");
+	gtk_window_set_default_size(GTK_WINDOW(window), 520, 560);
+	gtk_window_set_resizable(GTK_WINDOW(window), TRUE);
+	gtk_widget_add_css_class(window, "gpet-settings");
+	return window;
+}
+
+static GtkWidget* gpet_drawing_area_new(int width, int height) {
+	GtkWidget *area = gtk_drawing_area_new();
+	gtk_widget_set_size_request(area, width, height);
+	gtk_widget_add_css_class(area, "gpet-transparent");
+	return area;
+}
+
+static void gpet_show_popover(GtkPopover *popover) {
+	gtk_popover_popup(popover);
+}
+
+static void gpet_popover_point_to(GtkPopover *popover, int x, int y) {
+	GdkRectangle rect = {
+		.x = x,
+		.y = y,
+		.width = 1,
+		.height = 1,
+	};
+	gtk_popover_set_has_arrow(popover, FALSE);
+	gtk_popover_set_position(popover, GTK_POS_TOP);
+	gtk_popover_set_pointing_to(popover, &rect);
+}
+
+static void gpet_hide_popover(GtkPopover *popover) {
+	gtk_popover_popdown(popover);
+}
+
+static gboolean gpet_diag_quit(gpointer app) {
+	g_application_quit(G_APPLICATION(app));
+	return G_SOURCE_REMOVE;
+}
+
+static void gpet_set_draw_func(GtkWidget *area, uintptr_t data) {
+	gtk_drawing_area_set_draw_func(
+		GTK_DRAWING_AREA(area),
+		(GtkDrawingAreaDrawFunc)gpetDraw,
+		(gpointer)data,
+		NULL
+	);
+}
+
+static void gpet_connect_signal(gpointer instance, const char *signal, GCallback callback, uintptr_t data) {
+	g_signal_connect_data(instance, signal, callback, (gpointer)data, NULL, 0);
+}
+
+static guint gpet_timeout_add_ms(guint interval, GSourceFunc callback, uintptr_t data) {
+	return g_timeout_add(interval, callback, (gpointer)data);
+}
+
+static gboolean gpet_source_remove(guint source_id) {
+	return g_source_remove(source_id);
+}
+
+static guint gpet_timeout_add_seconds_quit(guint interval, GtkApplication *app) {
+	return g_timeout_add_seconds(interval, (GSourceFunc)gpet_diag_quit, app);
+}
+
+static void gpet_quit_application(GtkApplication *app) {
+	if (app != NULL) {
+		g_application_quit(G_APPLICATION(app));
+	}
+}
+
+static void gpet_unparent_widget(GtkWidget *widget) {
+	if (widget != NULL) {
+		gtk_widget_unparent(widget);
+	}
+}
+
+static void gpet_window_begin_move(GtkWidget *window, GtkGestureDrag *gesture, double start_x, double start_y) {
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	if (surface == NULL || !GDK_IS_TOPLEVEL(surface)) {
+		return;
+	}
+	GdkDevice *device = gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(gesture));
+	guint32 timestamp = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture));
+	gdk_toplevel_begin_move(
+		GDK_TOPLEVEL(surface),
+		device,
+		1,
+		start_x,
+		start_y,
+		timestamp
+	);
+}
+
+static gboolean gpet_window_get_x11_position(GtkWidget *window, int *x, int *y) {
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	if (surface == NULL || !GDK_IS_X11_SURFACE(surface)) {
+		return FALSE;
+	}
+	Display *display = GDK_SURFACE_XDISPLAY(surface);
+	Window xid = gdk_x11_surface_get_xid(surface);
+	Window child = 0;
+	int root_x = 0;
+	int root_y = 0;
+	if (!XTranslateCoordinates(display, xid, DefaultRootWindow(display), 0, 0, &root_x, &root_y, &child)) {
+		return FALSE;
+	}
+	*x = root_x;
+	*y = root_y;
+	return TRUE;
+}
+
+static gboolean gpet_window_restore_x11_position(GtkWidget *window, int x, int y) {
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	if (surface == NULL || !GDK_IS_X11_SURFACE(surface)) {
+		return FALSE;
+	}
+	Display *display = GDK_SURFACE_XDISPLAY(surface);
+	Window xid = gdk_x11_surface_get_xid(surface);
+	XMoveWindow(display, xid, x, y);
+	XFlush(display);
+	return TRUE;
+}
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"log"
+	"math"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime/cgo"
+	"strconv"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"gpet/internal/contracts"
+)
+
+type HostConfig struct {
+	Title         string
+	Width         int
+	Height        int
+	FrameInterval uint
+}
+
+func DefaultHostConfig() HostConfig {
+	return HostConfig{
+		Title:         "gpet GTK4 Host",
+		Width:         260,
+		Height:        260,
+		FrameInterval: 16,
+	}
+}
+
+type DesktopHost struct {
+	config         HostConfig
+	app            *RuntimeApp
+	gtkApp         *C.GtkApplication
+	window         *C.GtkWidget
+	area           *C.GtkWidget
+	menuPopover    *C.GtkWidget
+	settingsWindow *C.GtkWidget
+	trayCmd        *exec.Cmd
+
+	hostEntry    *C.GtkWidget
+	portEntry    *C.GtkWidget
+	tokenEntry   *C.GtkWidget
+	packEntry    *C.GtkWidget
+	statusLabel  *C.GtkWidget
+	summaryLabel *C.GtkWidget
+	stateLabel   *C.GtkWidget
+	alwaysOnTop  *C.GtkWidget
+
+	snapshot   contracts.RuntimeSnapshot
+	lastTick   time.Time
+	phase      float64
+	press      float64
+	pressX     float64
+	pressY     float64
+	dragged    bool
+	menuX      float64
+	menuY      float64
+	tickSource C.guint
+	closed     bool
+}
+
+func hostFromUserData(userData C.gpointer) *DesktopHost {
+	handle := cgo.Handle(uintptr(userData))
+	return handle.Value().(*DesktopHost)
+}
+
+func NewDesktopHost(config HostConfig, app *RuntimeApp) *DesktopHost {
+	return &DesktopHost{
+		config:   config,
+		app:      app,
+		lastTick: time.Now(),
+	}
+}
+
+func (h *DesktopHost) Activate(app *C.GtkApplication) {
+	h.gtkApp = app
+	h.snapshot = h.app.Ready()
+	h.app.SetSnapshotSink(h.onSnapshot)
+
+	C.gpet_install_css()
+
+	title := C.CString(h.config.Title)
+	defer C.free(unsafe.Pointer(title))
+
+	h.window = C.gpet_window_new(app, title, C.int(h.config.Width), C.int(h.config.Height))
+	h.area = C.gpet_drawing_area_new(C.int(h.config.Width), C.int(h.config.Height))
+	h.menuPopover = h.buildMenuPopover()
+	h.settingsWindow = h.buildSettingsWindow()
+	if h.app.settings.UI.ShowTray {
+		h.startTrayHelper()
+	}
+	h.installSignalHandlers()
+
+	C.gpet_set_draw_func(h.area, C.uintptr_t(cgo.NewHandle(h)))
+
+	click := C.gtk_gesture_click_new()
+	C.gtk_gesture_single_set_button((*C.GtkGestureSingle)(unsafe.Pointer(click)), C.guint(1))
+	signalReleased := cString("released")
+	defer freeCString(signalReleased)
+	C.gpet_connect_signal(C.gpointer(click), signalReleased, C.GCallback(C.gpetPrimaryReleased), C.uintptr_t(cgo.NewHandle(h)))
+	C.gtk_widget_add_controller(h.area, (*C.GtkEventController)(unsafe.Pointer(click)))
+
+	rclick := C.gtk_gesture_click_new()
+	C.gtk_gesture_single_set_button((*C.GtkGestureSingle)(unsafe.Pointer(rclick)), C.guint(3))
+	signalPressed := cString("pressed")
+	defer freeCString(signalPressed)
+	C.gpet_connect_signal(C.gpointer(rclick), signalPressed, C.GCallback(C.gpetSecondaryPressed), C.uintptr_t(cgo.NewHandle(h)))
+	C.gtk_widget_add_controller(h.area, (*C.GtkEventController)(unsafe.Pointer(rclick)))
+
+	drag := C.gtk_gesture_drag_new()
+	signalDragBegin := cString("drag-begin")
+	defer freeCString(signalDragBegin)
+	C.gpet_connect_signal(C.gpointer(drag), signalDragBegin, C.GCallback(C.gpetDragBegin), C.uintptr_t(cgo.NewHandle(h)))
+	signalDragEnd := cString("drag-end")
+	defer freeCString(signalDragEnd)
+	C.gpet_connect_signal(C.gpointer(drag), signalDragEnd, C.GCallback(C.gpetDragEnd), C.uintptr_t(cgo.NewHandle(h)))
+	C.gtk_widget_add_controller(h.area, (*C.GtkEventController)(unsafe.Pointer(drag)))
+
+	signalClose := cString("close-request")
+	defer freeCString(signalClose)
+	C.gpet_connect_signal(C.gpointer(h.window), signalClose, C.GCallback(C.gpetHostShutdown), C.uintptr_t(cgo.NewHandle(h)))
+	C.gpet_connect_signal(C.gpointer(h.settingsWindow), signalClose, C.GCallback(C.gpetSettingsClose), C.uintptr_t(cgo.NewHandle(h)))
+
+	C.gtk_widget_set_parent(h.menuPopover, h.area)
+	C.gtk_window_set_child((*C.GtkWindow)(unsafe.Pointer(h.window)), h.area)
+	C.gtk_window_present((*C.GtkWindow)(unsafe.Pointer(h.window)))
+	C.gpet_window_restore_x11_position(h.window, C.int(h.app.settings.Window.X), C.int(h.app.settings.Window.Y))
+	h.tickSource = C.gpet_timeout_add_ms(C.guint(h.config.FrameInterval), (C.GSourceFunc)(C.gpetTick), C.uintptr_t(cgo.NewHandle(h)))
+	if os.Getenv("GPET_DIAG") == "1" {
+		log.Printf("gpet diag: window presented tray=%t session=%q wayland=%q",
+			h.trayCmd != nil,
+			os.Getenv("XDG_SESSION_TYPE"),
+			os.Getenv("WAYLAND_DISPLAY"),
+		)
+		C.gpet_timeout_add_seconds_quit(2, app)
+	}
+
+	h.applySettingsSummary(h.app.SettingsSummary())
+	log.Printf("gpet GTK4 host ready, MCP HTTP listening on %s", h.app.MCPAddress())
+}
+
+func (h *DesktopHost) Tick() bool {
+	if h.closed || h.area == nil {
+		return false
+	}
+	now := time.Now()
+	elapsed := now.Sub(h.lastTick).Seconds()
+	h.lastTick = now
+
+	h.phase += elapsed * 3.2
+	if h.press > 0 {
+		h.press -= elapsed / 0.42
+		if h.press < 0 {
+			h.press = 0
+		}
+	}
+
+	h.snapshot = h.app.Step()
+	C.gtk_widget_queue_draw(h.area)
+	return true
+}
+
+func (h *DesktopHost) OnPrimaryRelease(x, y float64) {
+	if h.dragged {
+		h.dragged = false
+		return
+	}
+	h.pressX = x
+	h.pressY = y
+	h.press = 1
+	if _, err := h.app.Click(); err != nil {
+		log.Printf("ui click failed: %v", err)
+	}
+}
+
+func (h *DesktopHost) OnDragBegin(startX, startY float64, gesture *C.GtkGestureDrag) {
+	h.dragged = true
+	C.gpet_window_begin_move(h.window, gesture, C.double(startX), C.double(startY))
+}
+
+func (h *DesktopHost) OnDragEnd() {
+	var x C.int
+	var y C.int
+	if C.gpet_window_get_x11_position(h.window, &x, &y) == C.TRUE {
+		if err := h.app.SaveWindowPosition(int(x), int(y)); err != nil {
+			log.Printf("save window position failed: %v", err)
+			setLabelText(h.statusLabel, "窗口位置保存失败")
+			return
+		}
+		setLabelText(h.statusLabel, "窗口位置已保存")
+		return
+	}
+	setLabelText(h.statusLabel, "当前后端不支持读取绝对窗口坐标，位置未持久化")
+}
+
+func (h *DesktopHost) OnSecondaryPress(x, y float64) {
+	h.menuX = x
+	h.menuY = y
+	C.gpet_popover_point_to((*C.GtkPopover)(unsafe.Pointer(h.menuPopover)), C.int(x), C.int(y))
+	C.gpet_show_popover((*C.GtkPopover)(unsafe.Pointer(h.menuPopover)))
+}
+
+func (h *DesktopHost) Shutdown() bool {
+	if h.closed {
+		return false
+	}
+	h.closed = true
+	h.app.SetSnapshotSink(nil)
+	if h.tickSource != 0 {
+		C.gpet_source_remove(h.tickSource)
+		h.tickSource = 0
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := h.app.ShutdownMCPServer(ctx); err != nil {
+		log.Printf("mcp shutdown warning: %v", err)
+	}
+	if h.trayCmd != nil && h.trayCmd.Process != nil {
+		_ = h.trayCmd.Process.Signal(syscall.SIGTERM)
+		_, _ = h.trayCmd.Process.Wait()
+		h.trayCmd = nil
+	}
+	if h.menuPopover != nil {
+		C.gpet_hide_popover((*C.GtkPopover)(unsafe.Pointer(h.menuPopover)))
+		C.gpet_unparent_widget(h.menuPopover)
+		h.menuPopover = nil
+	}
+	if h.settingsWindow != nil {
+		C.gtk_widget_set_visible(h.settingsWindow, C.FALSE)
+	}
+	h.area = nil
+	h.window = nil
+	h.settingsWindow = nil
+	h.app.Close()
+	C.gpet_quit_application(h.gtkApp)
+	return false
+}
+
+func (h *DesktopHost) installSignalHandlers() {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGTERM)
+	go func() {
+		for sig := range signals {
+			switch sig {
+			case syscall.SIGUSR1:
+				h.openSettings()
+			case syscall.SIGTERM:
+				h.quitClicked()
+			}
+		}
+	}()
+}
+
+func (h *DesktopHost) startTrayHelper() {
+	helper := exec.Command("/tmp/gpet-tray-helper", strconv.Itoa(os.Getpid()))
+	helper.Stdout = os.Stdout
+	helper.Stderr = os.Stderr
+	if err := helper.Start(); err != nil {
+		log.Printf("start tray helper failed: %v", err)
+		setLabelText(h.statusLabel, "托盘启动失败，使用右键菜单")
+		return
+	}
+	h.trayCmd = helper
+}
+
+func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
+	h.snapshot = snapshot
+	if !h.closed && h.area != nil {
+		C.gtk_widget_queue_draw(h.area)
+	}
+}
+
+func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
+	w := float64(width)
+	ht := float64(height)
+	size := math.Min(w, ht)
+	cx := w * 0.5
+	cy := ht*0.56 + math.Sin(h.phase)*5
+	bodyRadius := size * 0.31
+
+	C.cairo_set_operator(cr, C.CAIRO_OPERATOR_CLEAR)
+	C.cairo_paint(cr)
+	C.cairo_set_operator(cr, C.CAIRO_OPERATOR_OVER)
+
+	squash := h.press
+	drawShadow(cr, cx, ht*0.82, bodyRadius*(1.0+squash*0.08), size*0.045)
+	drawTail(cr, cx+bodyRadius*0.82, cy-bodyRadius*0.08, size*0.075, h.phase)
+	drawEar(cr, cx-bodyRadius*0.43, cy-bodyRadius*0.86, size*0.085, h.phase)
+	drawEar(cr, cx+bodyRadius*0.43, cy-bodyRadius*0.86, size*0.085, -h.phase)
+	drawBody(cr, cx, cy, bodyRadius, squash, paletteForSnapshot(h.snapshot))
+	drawFace(cr, cx, cy-bodyRadius*0.06, bodyRadius, squash)
+
+	if h.snapshot.Bubble.Visible && h.snapshot.Bubble.Text != "" {
+		drawBubble(cr, cx, 20, trimBubbleText(h.snapshot.Bubble.Text), bubbleColorForSnapshot(h.snapshot))
+	}
+	if h.press > 0 {
+		drawPressFeedback(cr, h.pressX, h.pressY, h.press)
+	}
+}
+
+func (h *DesktopHost) buildMenuPopover() *C.GtkWidget {
+	popover := C.gtk_popover_new()
+	C.gtk_widget_add_css_class(popover, cString("gpet-menu"))
+	box := C.gtk_box_new(C.GTK_ORIENTATION_VERTICAL, 6)
+	openBtn := newButton("打开设置")
+	reloadBtn := newButton("重新加载宠物包")
+	quitBtn := newButton("退出")
+
+	connectClicked(openBtn, h.openSettingsClicked)
+	connectClicked(reloadBtn, h.reloadPackClicked)
+	connectClicked(quitBtn, h.quitClicked)
+
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), openBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), reloadBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), quitBtn)
+	C.gtk_popover_set_child((*C.GtkPopover)(unsafe.Pointer(popover)), box)
+	return popover
+}
+
+func (h *DesktopHost) buildSettingsWindow() *C.GtkWidget {
+	window := C.gpet_settings_window_new(h.gtkApp)
+
+	root := C.gtk_box_new(C.GTK_ORIENTATION_VERTICAL, 12)
+	C.gtk_widget_set_margin_top(root, 18)
+	C.gtk_widget_set_margin_bottom(root, 18)
+	C.gtk_widget_set_margin_start(root, 18)
+	C.gtk_widget_set_margin_end(root, 18)
+
+	card := C.gtk_box_new(C.GTK_ORIENTATION_VERTICAL, 10)
+	C.gtk_widget_add_css_class(card, cString("gpet-card"))
+
+	h.hostEntry = newEntry()
+	h.portEntry = newEntry()
+	h.tokenEntry = newEntry()
+	h.packEntry = newEntry()
+	h.alwaysOnTop = C.gtk_check_button_new_with_label(cString("宠物窗口置顶"))
+	h.summaryLabel = C.gtk_label_new(nil)
+	h.stateLabel = C.gtk_label_new(nil)
+	h.statusLabel = C.gtk_label_new(nil)
+
+	appendLabeledField(card, "MCP 监听地址", h.hostEntry)
+	appendLabeledField(card, "端口", h.portEntry)
+	appendLabeledField(card, "Token", h.tokenEntry)
+	appendLabeledField(card, "宠物包路径", h.packEntry)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(card)), h.alwaysOnTop)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(card)), h.summaryLabel)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(card)), h.stateLabel)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(card)), h.statusLabel)
+
+	actions := C.gtk_box_new(C.GTK_ORIENTATION_HORIZONTAL, 8)
+	saveBtn := newButton("保存设置")
+	reloadBtn := newButton("重新加载宠物包")
+	copyBtn := newButton("复制 Token")
+	regenBtn := newButton("重新生成 Token")
+	closeBtn := newButton("关闭")
+	connectClicked(saveBtn, h.saveSettingsClicked)
+	connectClicked(reloadBtn, h.reloadPackClicked)
+	connectClicked(copyBtn, h.copyTokenClicked)
+	connectClicked(regenBtn, h.regenerateTokenClicked)
+	connectClicked(closeBtn, h.closeSettingsClicked)
+
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(actions)), copyBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(actions)), regenBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(actions)), reloadBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(actions)), saveBtn)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(actions)), closeBtn)
+
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(root)), card)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(root)), actions)
+	C.gtk_window_set_child((*C.GtkWindow)(unsafe.Pointer(window)), root)
+	return window
+}
+
+func (h *DesktopHost) openSettings() {
+	if h.closed || h.settingsWindow == nil {
+		return
+	}
+	C.gtk_window_present((*C.GtkWindow)(unsafe.Pointer(h.settingsWindow)))
+	h.applySettingsSummary(h.app.SettingsSummary())
+}
+
+func (h *DesktopHost) applySettingsSummary(summary SettingsSummary) {
+	if h.closed || h.summaryLabel == nil || h.stateLabel == nil || h.statusLabel == nil {
+		return
+	}
+	setEntryText(h.hostEntry, summary.MCPHost)
+	setEntryText(h.portEntry, strconv.Itoa(summary.MCPPort))
+	setEntryText(h.tokenEntry, summary.MCPToken)
+	if summary.PetPackPath == "内置默认宠物包" {
+		setEntryText(h.packEntry, "")
+	} else {
+		setEntryText(h.packEntry, summary.PetPackPath)
+	}
+	C.gtk_check_button_set_active((*C.GtkCheckButton)(unsafe.Pointer(h.alwaysOnTop)), cBool(summary.AlwaysOnTop))
+	setLabelText(h.summaryLabel, "当前宠物包: "+summary.PetPackPath+"\nMCP: "+summary.MCPHost+":"+strconv.Itoa(summary.MCPPort))
+	h.updateRuntimeSummary()
+}
+
+func (h *DesktopHost) saveSettings() error {
+	host := entryText(h.hostEntry)
+	if host == "" {
+		return errors.New("MCP 监听地址不能为空")
+	}
+	port, err := strconv.Atoi(entryText(h.portEntry))
+	if err != nil || port < 1024 || port > 65535 {
+		return errors.New("端口必须在 1024 到 65535 之间")
+	}
+	summary, err := h.app.SaveSettings(SaveSettingsRequest{
+		PetPackPath: entryText(h.packEntry),
+		MCPHost:     host,
+		MCPPort:     port,
+		MCPToken:    entryText(h.tokenEntry),
+		AlwaysOnTop: goBool(C.gtk_check_button_get_active((*C.GtkCheckButton)(unsafe.Pointer(h.alwaysOnTop)))),
+	})
+	if err != nil {
+		return err
+	}
+	h.applySettingsSummary(summary)
+	setLabelText(h.statusLabel, "设置已保存，MCP 服务已按新配置重启")
+	return nil
+}
+
+func (h *DesktopHost) regenerateToken() error {
+	summary, err := h.app.SaveSettings(SaveSettingsRequest{
+		PetPackPath: entryText(h.packEntry),
+		MCPHost:     entryText(h.hostEntry),
+		MCPPort:     mustAtoi(entryText(h.portEntry)),
+		AlwaysOnTop: goBool(C.gtk_check_button_get_active((*C.GtkCheckButton)(unsafe.Pointer(h.alwaysOnTop)))),
+		Regenerate:  true,
+	})
+	if err != nil {
+		return err
+	}
+	h.applySettingsSummary(summary)
+	setLabelText(h.statusLabel, "Token 已重新生成，旧 Token 已失效")
+	return nil
+}
+
+func (h *DesktopHost) reloadPetPack() error {
+	summary, err := h.app.ReloadPetPack()
+	if err != nil {
+		return err
+	}
+	h.applySettingsSummary(summary)
+	setLabelText(h.statusLabel, "宠物包已重新加载")
+	return nil
+}
+
+func (h *DesktopHost) copyToken() {
+	display := C.gdk_display_get_default()
+	if display == nil {
+		setLabelText(h.statusLabel, "剪贴板不可用")
+		return
+	}
+	clipboard := C.gdk_display_get_clipboard(display)
+	token := cString(h.app.Token())
+	defer freeCString(token)
+	C.gdk_clipboard_set_text(clipboard, token)
+	setLabelText(h.statusLabel, "Token 已复制")
+}
+
+func (h *DesktopHost) updateRuntimeSummary() {
+	snapshot := h.app.Snapshot()
+	stateText := "当前状态: " + string(snapshot.State) +
+		"\n情绪: " + string(snapshot.Emotion) +
+		"\n队列深度: " + strconv.Itoa(snapshot.QueueDepth)
+	if h.trayCmd != nil {
+		stateText += "\n托盘: 已启用"
+	} else {
+		stateText += "\n托盘: 未启用，使用右键菜单"
+	}
+	if snapshot.Task.Status != contracts.TaskStatusNone {
+		stateText += "\n任务: " + string(snapshot.Task.Status) + " / " + snapshot.Task.Label
+	}
+	setLabelText(h.stateLabel, stateText)
+}
+
+func (h *DesktopHost) openSettingsClicked() {
+	h.openSettings()
+}
+
+func (h *DesktopHost) reloadPackClicked() {
+	if err := h.reloadPetPack(); err != nil {
+		setLabelText(h.statusLabel, err.Error())
+	}
+}
+
+func (h *DesktopHost) saveSettingsClicked() {
+	if err := h.saveSettings(); err != nil {
+		setLabelText(h.statusLabel, err.Error())
+	}
+}
+
+func (h *DesktopHost) copyTokenClicked() {
+	h.copyToken()
+}
+
+func (h *DesktopHost) regenerateTokenClicked() {
+	if err := h.regenerateToken(); err != nil {
+		setLabelText(h.statusLabel, err.Error())
+	}
+}
+
+func (h *DesktopHost) closeSettingsClicked() {
+	h.hideSettings()
+}
+
+func (h *DesktopHost) quitClicked() {
+	C.gtk_window_close((*C.GtkWindow)(unsafe.Pointer(h.window)))
+}
+
+func (h *DesktopHost) hideSettings() {
+	if h.closed || h.settingsWindow == nil {
+		return
+	}
+	C.gtk_widget_set_visible(h.settingsWindow, C.FALSE)
+}
+
+func newButton(label string) *C.GtkWidget {
+	cLabel := cString(label)
+	defer freeCString(cLabel)
+	return C.gtk_button_new_with_label(cLabel)
+}
+
+func newEntry() *C.GtkWidget {
+	return C.gtk_entry_new()
+}
+
+func appendLabeledField(parent *C.GtkWidget, label string, field *C.GtkWidget) {
+	cLabel := cString(label)
+	defer freeCString(cLabel)
+	box := C.gtk_box_new(C.GTK_ORIENTATION_VERTICAL, 4)
+	lbl := C.gtk_label_new(cLabel)
+	C.gtk_label_set_xalign((*C.GtkLabel)(unsafe.Pointer(lbl)), 0)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), lbl)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), field)
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(parent)), box)
+}
+
+func connectClicked(button *C.GtkWidget, fn func()) {
+	clickHandlers = append(clickHandlers, fn)
+	index := len(clickHandlers) - 1
+	C.g_signal_connect_data(
+		C.gpointer(button),
+		cString("clicked"),
+		C.GCallback(C.gpetButtonClicked),
+		C.gpointer(uintptr(index)),
+		nil,
+		0,
+	)
+}
+
+func mustAtoi(text string) int {
+	value, err := strconv.Atoi(text)
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+var clickHandlers []func()
+
+func cString(s string) *C.char {
+	return C.CString(s)
+}
+
+func freeCString(s *C.char) {
+	C.free(unsafe.Pointer(s))
+}
+
+func setEntryText(entry *C.GtkWidget, value string) {
+	cValue := cString(value)
+	defer freeCString(cValue)
+	C.gtk_editable_set_text((*C.GtkEditable)(unsafe.Pointer(entry)), cValue)
+}
+
+func entryText(entry *C.GtkWidget) string {
+	return C.GoString(C.gtk_editable_get_text((*C.GtkEditable)(unsafe.Pointer(entry))))
+}
+
+func setLabelText(label *C.GtkWidget, value string) {
+	if label == nil {
+		return
+	}
+	cValue := cString(value)
+	defer freeCString(cValue)
+	C.gtk_label_set_text((*C.GtkLabel)(unsafe.Pointer(label)), cValue)
+}
+
+func cBool(v bool) C.gboolean {
+	if v {
+		return C.TRUE
+	}
+	return C.FALSE
+}
+
+func goBool(v C.gboolean) bool {
+	return v != C.FALSE
+}
+
+func paletteForSnapshot(snapshot contracts.RuntimeSnapshot) [3][4]float64 {
+	switch snapshot.Sprite {
+	case "happy":
+		return [3][4]float64{{0.96, 0.79, 0.36, 1}, {0.91, 0.52, 0.31, 1}, {0.85, 0.35, 0.31, 1}}
+	case "working":
+		return [3][4]float64{{0.82, 0.70, 0.36, 1}, {0.66, 0.51, 0.32, 1}, {0.38, 0.41, 0.36, 1}}
+	case "error":
+		return [3][4]float64{{0.87, 0.40, 0.36, 1}, {0.74, 0.24, 0.20, 1}, {0.43, 0.20, 0.19, 1}}
+	default:
+		return [3][4]float64{{0.96, 0.74, 0.48, 1}, {0.95, 0.71, 0.45, 1}, {0.70, 0.38, 0.26, 1}}
+	}
+}
+
+func bubbleColorForSnapshot(snapshot contracts.RuntimeSnapshot) [4]float64 {
+	switch snapshot.State {
+	case contracts.RuntimeStateError:
+		return [4]float64{0.96, 0.91, 0.90, 0.95}
+	case contracts.RuntimeStateWorking:
+		return [4]float64{0.97, 0.95, 0.88, 0.95}
+	default:
+		return [4]float64{1, 1, 1, 0.92}
+	}
+}
+
+func trimBubbleText(text string) string {
+	runes := []rune(text)
+	if len(runes) <= 10 {
+		return text
+	}
+	return string(runes[:10])
+}
+
+//export gpetActivate
+func gpetActivate(app *C.GtkApplication, userData C.gpointer) {
+	host := hostFromUserData(userData)
+	host.Activate(app)
+}
+
+//export gpetButtonClicked
+func gpetButtonClicked(_ *C.GtkButton, userData C.gpointer) {
+	index := int(uintptr(userData))
+	if index >= 0 && index < len(clickHandlers) {
+		clickHandlers[index]()
+	}
+}
+
+//export gpetDraw
+func gpetDraw(area *C.GtkDrawingArea, cr *C.cairo_t, width, height C.int, userData C.gpointer) {
+	_ = area
+	host := hostFromUserData(userData)
+	host.Draw(cr, int(width), int(height))
+}
+
+//export gpetTick
+func gpetTick(userData C.gpointer) C.gboolean {
+	host := hostFromUserData(userData)
+	if host.Tick() {
+		host.updateRuntimeSummary()
+		return C.G_SOURCE_CONTINUE
+	}
+	return C.G_SOURCE_REMOVE
+}
+
+//export gpetPrimaryReleased
+func gpetPrimaryReleased(gesture *C.GtkGestureClick, nPress C.int, x, y C.double, userData C.gpointer) {
+	_ = gesture
+	_ = nPress
+	host := hostFromUserData(userData)
+	host.OnPrimaryRelease(float64(x), float64(y))
+}
+
+//export gpetSecondaryPressed
+func gpetSecondaryPressed(gesture *C.GtkGestureClick, nPress C.int, x, y C.double, userData C.gpointer) {
+	_ = gesture
+	_ = nPress
+	_ = x
+	_ = y
+	host := hostFromUserData(userData)
+	host.OnSecondaryPress(float64(x), float64(y))
+}
+
+//export gpetDragBegin
+func gpetDragBegin(gesture *C.GtkGestureDrag, startX, startY C.double, userData C.gpointer) {
+	host := hostFromUserData(userData)
+	host.OnDragBegin(float64(startX), float64(startY), gesture)
+}
+
+//export gpetDragEnd
+func gpetDragEnd(gesture *C.GtkGestureDrag, offsetX, offsetY C.double, userData C.gpointer) {
+	_ = gesture
+	_ = offsetX
+	_ = offsetY
+	host := hostFromUserData(userData)
+	host.OnDragEnd()
+}
+
+//export gpetHostShutdown
+func gpetHostShutdown(window *C.GtkWindow, userData C.gpointer) C.gboolean {
+	_ = window
+	host := hostFromUserData(userData)
+	if host.Shutdown() {
+		return C.TRUE
+	}
+	return C.FALSE
+}
+
+//export gpetSettingsClose
+func gpetSettingsClose(window *C.GtkWindow, userData C.gpointer) C.gboolean {
+	_ = window
+	host := hostFromUserData(userData)
+	host.hideSettings()
+	return C.TRUE
+}
