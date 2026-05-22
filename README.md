@@ -6,7 +6,7 @@
 
 - 默认 Linux 构建入口是 `cmd/gpet-gtk4`
 - 后端复用 `internal/runtime`、`internal/settings`、`internal/mcphttp`、`internal/petpack`
-- Linux 托盘通过独立的 `cmd/gpet-tray-helper` 进程承载 GTK3/Ayatana 依赖，避免与 GTK4 主进程混用
+- Linux 托盘通过主进程内的 StatusNotifierItem/DBus 实现承载，不再依赖单独 helper 进程
 - 根入口 `go build .` 与 `cmd/gpet-gtk4` 现在都走同一个 GTK4 宿主实现
 
 ## 构建
@@ -27,7 +27,7 @@ CGO_ENABLED=1 go build -o bin/gpet ./cmd/gpet-gtk4
 GPET_DIAG=1 ./bin/gpet
 ```
 
-诊断模式会输出当前宠物包、MCP 地址、窗口启动状态，以及托盘辅助进程是否正常拉起。
+诊断模式会输出当前宠物包、MCP 地址、窗口启动状态，以及托盘是否正常注册。
 
 ## 配置
 

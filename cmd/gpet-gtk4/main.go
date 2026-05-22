@@ -1,5 +1,3 @@
-//go:build !legacy_wails
-
 package main
 
 import (

@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"runtime"
 	"runtime/cgo"
 	"unsafe"
@@ -53,15 +52,6 @@ func Run() error {
 	host := NewDesktopHost(DefaultHostConfig(), runtimeApp)
 	hostHandle := cgo.NewHandle(host)
 	defer hostHandle.Delete()
-
-	if _, err := os.Stat("/tmp/gpet-tray-helper"); err != nil {
-		cmd := exec.Command("go", "build", "-o", "/tmp/gpet-tray-helper", "./cmd/gpet-tray-helper")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			log.Printf("build tray helper failed: %v", err)
-		}
-	}
 
 	appID := C.CString("dev.gpet.gtk4")
 	defer C.free(unsafe.Pointer(appID))

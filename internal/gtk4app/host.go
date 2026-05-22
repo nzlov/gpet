@@ -37,6 +37,22 @@ static void gpet_install_css() {
 		"  background: #ffffff;"
 		"  border-radius: 10px;"
 		"  padding: 14px;"
+		"}"
+		".gpet-bubble-popover {"
+		"  background: transparent;"
+		"  box-shadow: none;"
+		"  border: none;"
+		"  padding: 0;"
+		"}"
+		".gpet-bubble {"
+		"  background: rgba(255, 255, 255, 0.92);"
+		"  border: 1px solid rgba(36, 48, 43, 0.12);"
+		"  border-radius: 16px;"
+		"  padding: 14px 18px;"
+		"}"
+		".gpet-bubble-label {"
+		"  color: #243447;"
+		"  font-weight: 700;"
 		"}";
 
 	GtkCssProvider *provider = gtk_css_provider_new();
@@ -73,6 +89,29 @@ static GtkWidget* gpet_drawing_area_new(int width, int height) {
 	gtk_widget_set_size_request(area, width, height);
 	gtk_widget_add_css_class(area, "gpet-transparent");
 	return area;
+}
+
+static GtkWidget* gpet_bubble_popover_new() {
+	GtkWidget *popover = gtk_popover_new();
+	gtk_widget_add_css_class(popover, "gpet-bubble-popover");
+	gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
+	gtk_popover_set_autohide(GTK_POPOVER(popover), FALSE);
+	gtk_popover_set_position(GTK_POPOVER(popover), GTK_POS_TOP);
+	return popover;
+}
+
+static GtkWidget* gpet_bubble_label_new() {
+	GtkWidget *label = gtk_label_new(NULL);
+	gtk_widget_add_css_class(label, "gpet-bubble-label");
+	gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+	gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+	gtk_label_set_max_width_chars(GTK_LABEL(label), 14);
+	gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+	return label;
+}
+
+static void gpet_popover_set_offset(GtkPopover *popover, int x, int y) {
+	gtk_popover_set_offset(popover, x, y);
 }
 
 static void gpet_show_popover(GtkPopover *popover) {
@@ -183,6 +222,7 @@ static gboolean gpet_window_restore_x11_position(GtkWidget *window, int x, int y
 	XFlush(display);
 	return TRUE;
 }
+
 */
 import "C"
 
@@ -192,11 +232,8 @@ import (
 	"log"
 	"math"
 	"os"
-	"os/exec"
-	"os/signal"
 	"runtime/cgo"
 	"strconv"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -213,8 +250,8 @@ type HostConfig struct {
 func DefaultHostConfig() HostConfig {
 	return HostConfig{
 		Title:         "gpet GTK4 Host",
-		Width:         260,
-		Height:        260,
+		Width:         220,
+		Height:        220,
 		FrameInterval: 16,
 	}
 }
@@ -226,8 +263,10 @@ type DesktopHost struct {
 	window         *C.GtkWidget
 	area           *C.GtkWidget
 	menuPopover    *C.GtkWidget
+	bubblePopover  *C.GtkWidget
+	bubbleLabel    *C.GtkWidget
 	settingsWindow *C.GtkWidget
-	trayCmd        *exec.Cmd
+	tray           *trayHandle
 
 	hostEntry    *C.GtkWidget
 	portEntry    *C.GtkWidget
@@ -249,6 +288,7 @@ type DesktopHost struct {
 	menuY      float64
 	tickSource C.guint
 	closed     bool
+	mainThread chan func()
 }
 
 func hostFromUserData(userData C.gpointer) *DesktopHost {
@@ -258,9 +298,10 @@ func hostFromUserData(userData C.gpointer) *DesktopHost {
 
 func NewDesktopHost(config HostConfig, app *RuntimeApp) *DesktopHost {
 	return &DesktopHost{
-		config:   config,
-		app:      app,
-		lastTick: time.Now(),
+		config:     config,
+		app:        app,
+		lastTick:   time.Now(),
+		mainThread: make(chan func(), 16),
 	}
 }
 
@@ -277,11 +318,11 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	h.window = C.gpet_window_new(app, title, C.int(h.config.Width), C.int(h.config.Height))
 	h.area = C.gpet_drawing_area_new(C.int(h.config.Width), C.int(h.config.Height))
 	h.menuPopover = h.buildMenuPopover()
+	h.bubblePopover = h.buildBubblePopover()
 	h.settingsWindow = h.buildSettingsWindow()
 	if h.app.settings.UI.ShowTray {
-		h.startTrayHelper()
+		h.startTray()
 	}
-	h.installSignalHandlers()
 
 	C.gpet_set_draw_func(h.area, C.uintptr_t(cgo.NewHandle(h)))
 
@@ -314,13 +355,14 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	C.gpet_connect_signal(C.gpointer(h.settingsWindow), signalClose, C.GCallback(C.gpetSettingsClose), C.uintptr_t(cgo.NewHandle(h)))
 
 	C.gtk_widget_set_parent(h.menuPopover, h.area)
+	C.gtk_widget_set_parent(h.bubblePopover, h.area)
 	C.gtk_window_set_child((*C.GtkWindow)(unsafe.Pointer(h.window)), h.area)
 	C.gtk_window_present((*C.GtkWindow)(unsafe.Pointer(h.window)))
 	C.gpet_window_restore_x11_position(h.window, C.int(h.app.settings.Window.X), C.int(h.app.settings.Window.Y))
 	h.tickSource = C.gpet_timeout_add_ms(C.guint(h.config.FrameInterval), (C.GSourceFunc)(C.gpetTick), C.uintptr_t(cgo.NewHandle(h)))
 	if os.Getenv("GPET_DIAG") == "1" {
 		log.Printf("gpet diag: window presented tray=%t session=%q wayland=%q",
-			h.trayCmd != nil,
+			h.tray != nil,
 			os.Getenv("XDG_SESSION_TYPE"),
 			os.Getenv("WAYLAND_DISPLAY"),
 		)
@@ -338,6 +380,7 @@ func (h *DesktopHost) Tick() bool {
 	now := time.Now()
 	elapsed := now.Sub(h.lastTick).Seconds()
 	h.lastTick = now
+	h.drainMainThread()
 
 	h.phase += elapsed * 3.2
 	if h.press > 0 {
@@ -348,6 +391,7 @@ func (h *DesktopHost) Tick() bool {
 	}
 
 	h.snapshot = h.app.Step()
+	h.syncBubblePopover()
 	C.gtk_widget_queue_draw(h.area)
 	return true
 }
@@ -409,15 +453,20 @@ func (h *DesktopHost) Shutdown() bool {
 	if err := h.app.ShutdownMCPServer(ctx); err != nil {
 		log.Printf("mcp shutdown warning: %v", err)
 	}
-	if h.trayCmd != nil && h.trayCmd.Process != nil {
-		_ = h.trayCmd.Process.Signal(syscall.SIGTERM)
-		_, _ = h.trayCmd.Process.Wait()
-		h.trayCmd = nil
+	if h.tray != nil {
+		h.tray.Close()
+		h.tray = nil
 	}
 	if h.menuPopover != nil {
 		C.gpet_hide_popover((*C.GtkPopover)(unsafe.Pointer(h.menuPopover)))
 		C.gpet_unparent_widget(h.menuPopover)
 		h.menuPopover = nil
+	}
+	if h.bubblePopover != nil {
+		C.gpet_hide_popover((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)))
+		C.gpet_unparent_widget(h.bubblePopover)
+		h.bubblePopover = nil
+		h.bubbleLabel = nil
 	}
 	if h.settingsWindow != nil {
 		C.gtk_widget_set_visible(h.settingsWindow, C.FALSE)
@@ -430,33 +479,6 @@ func (h *DesktopHost) Shutdown() bool {
 	return false
 }
 
-func (h *DesktopHost) installSignalHandlers() {
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGTERM)
-	go func() {
-		for sig := range signals {
-			switch sig {
-			case syscall.SIGUSR1:
-				h.openSettings()
-			case syscall.SIGTERM:
-				h.quitClicked()
-			}
-		}
-	}()
-}
-
-func (h *DesktopHost) startTrayHelper() {
-	helper := exec.Command("/tmp/gpet-tray-helper", strconv.Itoa(os.Getpid()))
-	helper.Stdout = os.Stdout
-	helper.Stderr = os.Stderr
-	if err := helper.Start(); err != nil {
-		log.Printf("start tray helper failed: %v", err)
-		setLabelText(h.statusLabel, "托盘启动失败，使用右键菜单")
-		return
-	}
-	h.trayCmd = helper
-}
-
 func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
 	h.snapshot = snapshot
 	if !h.closed && h.area != nil {
@@ -467,10 +489,11 @@ func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
 func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
 	w := float64(width)
 	ht := float64(height)
-	size := math.Min(w, ht)
+	size := math.Min(math.Min(w, ht), 260)
 	cx := w * 0.5
-	cy := ht*0.56 + math.Sin(h.phase)*5
-	bodyRadius := size * 0.31
+	topPadding := math.Max(8, (ht-size)*0.5)
+	cy := topPadding + size*0.54 + math.Sin(h.phase)*5
+	bodyRadius := size * 0.35
 
 	C.cairo_set_operator(cr, C.CAIRO_OPERATOR_CLEAR)
 	C.cairo_paint(cr)
@@ -483,10 +506,6 @@ func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
 	drawEar(cr, cx+bodyRadius*0.43, cy-bodyRadius*0.86, size*0.085, -h.phase)
 	drawBody(cr, cx, cy, bodyRadius, squash, paletteForSnapshot(h.snapshot))
 	drawFace(cr, cx, cy-bodyRadius*0.06, bodyRadius, squash)
-
-	if h.snapshot.Bubble.Visible && h.snapshot.Bubble.Text != "" {
-		drawBubble(cr, cx, 20, trimBubbleText(h.snapshot.Bubble.Text), bubbleColorForSnapshot(h.snapshot))
-	}
 	if h.press > 0 {
 		drawPressFeedback(cr, h.pressX, h.pressY, h.press)
 	}
@@ -509,6 +528,37 @@ func (h *DesktopHost) buildMenuPopover() *C.GtkWidget {
 	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(box)), quitBtn)
 	C.gtk_popover_set_child((*C.GtkPopover)(unsafe.Pointer(popover)), box)
 	return popover
+}
+
+func (h *DesktopHost) buildBubblePopover() *C.GtkWidget {
+	popover := C.gpet_bubble_popover_new()
+	card := C.gtk_box_new(C.GTK_ORIENTATION_VERTICAL, 0)
+	C.gtk_widget_add_css_class(card, cString("gpet-bubble"))
+	h.bubbleLabel = C.gpet_bubble_label_new()
+	C.gtk_box_append((*C.GtkBox)(unsafe.Pointer(card)), h.bubbleLabel)
+	C.gtk_popover_set_child((*C.GtkPopover)(unsafe.Pointer(popover)), card)
+	return popover
+}
+
+func (h *DesktopHost) syncBubblePopover() {
+	if h.closed || h.bubblePopover == nil || h.area == nil {
+		return
+	}
+	if !h.snapshot.Bubble.Visible || h.snapshot.Bubble.Text == "" {
+		C.gpet_hide_popover((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)))
+		return
+	}
+
+	setLabelText(h.bubbleLabel, trimBubbleText(h.snapshot.Bubble.Text))
+	rect := C.GdkRectangle{
+		x:      C.int(h.config.Width/2 - 1),
+		y:      16,
+		width:  2,
+		height: 2,
+	}
+	C.gtk_popover_set_pointing_to((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)), &rect)
+	C.gpet_popover_set_offset((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)), 0, -8)
+	C.gpet_show_popover((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)))
 }
 
 func (h *DesktopHost) buildSettingsWindow() *C.GtkWidget {
@@ -658,7 +708,7 @@ func (h *DesktopHost) updateRuntimeSummary() {
 	stateText := "当前状态: " + string(snapshot.State) +
 		"\n情绪: " + string(snapshot.Emotion) +
 		"\n队列深度: " + strconv.Itoa(snapshot.QueueDepth)
-	if h.trayCmd != nil {
+	if h.tray != nil {
 		stateText += "\n托盘: 已启用"
 	} else {
 		stateText += "\n托盘: 未启用，使用右键菜单"
@@ -708,6 +758,30 @@ func (h *DesktopHost) hideSettings() {
 		return
 	}
 	C.gtk_widget_set_visible(h.settingsWindow, C.FALSE)
+}
+
+func (h *DesktopHost) enqueueMainThread(fn func()) {
+	if fn == nil || h.closed {
+		return
+	}
+	select {
+	case h.mainThread <- fn:
+	default:
+		log.Printf("drop main-thread task: queue full")
+	}
+}
+
+func (h *DesktopHost) drainMainThread() {
+	for {
+		select {
+		case fn := <-h.mainThread:
+			if fn != nil {
+				fn()
+			}
+		default:
+			return
+		}
+	}
 }
 
 func newButton(label string) *C.GtkWidget {
@@ -817,11 +891,7 @@ func bubbleColorForSnapshot(snapshot contracts.RuntimeSnapshot) [4]float64 {
 }
 
 func trimBubbleText(text string) string {
-	runes := []rune(text)
-	if len(runes) <= 10 {
-		return text
-	}
-	return string(runes[:10])
+	return text
 }
 
 //export gpetActivate
