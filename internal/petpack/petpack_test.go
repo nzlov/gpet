@@ -148,6 +148,70 @@ func TestResolvePetdexZipURL(t *testing.T) {
 	}
 }
 
+func TestPetdexInstallURLSupportsLocalizedPetPages(t *testing.T) {
+	u, err := url.Parse("https://petdex.crafter.run/zh/pets/kirby")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, slug, err := petdexInstallURL(u)
+	if err != nil {
+		t.Fatalf("petdexInstallURL returned error: %v", err)
+	}
+	if got != "https://petdex.crafter.run/install/kirby" {
+		t.Fatalf("install URL = %q", got)
+	}
+	if slug != "kirby" {
+		t.Fatalf("slug = %q, want kirby", slug)
+	}
+}
+
+func TestDownloadPetdexInstallFiles(t *testing.T) {
+	var baseURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pets/kirby/pet.json":
+			_, _ = w.Write([]byte(`{"id":"kirby","displayName":"Kirby","spritesheetPath":"spritesheet.png"}`))
+		case "/pets/kirby/spritesheet.png":
+			_, _ = w.Write([]byte("png"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	baseURL = server.URL
+
+	files, err := downloadPetdexInstallFiles("kirby", []byte(`#!/bin/sh
+curl -fsSL -o "$PET_DIR/pet.json" '` + baseURL + `/pets/kirby/pet.json'
+curl -fsSL -o "$PET_DIR/spritesheet.png" '` + baseURL + `/pets/kirby/spritesheet.png'
+`))
+	if err != nil {
+		t.Fatalf("downloadPetdexInstallFiles returned error: %v", err)
+	}
+	pack, err := loadFromSource("petdex", memorySource{files: files})
+	if err != nil {
+		t.Fatalf("loadFromSource returned error: %v", err)
+	}
+	if pack.Manifest.ID != "kirby" || pack.Manifest.Name != "Kirby" {
+		t.Fatalf("manifest = %+v, want kirby/Kirby", pack.Manifest)
+	}
+	if pack.Assets.Sheet != "spritesheet.png" {
+		t.Fatalf("sheet = %q, want spritesheet.png", pack.Assets.Sheet)
+	}
+}
+
+func TestManualPetdexKirbyLoad(t *testing.T) {
+	if os.Getenv("GPET_TEST_REAL_PETDEX") != "1" {
+		t.Skip("set GPET_TEST_REAL_PETDEX=1 to load the live Petdex Kirby page")
+	}
+	pack, err := Load("https://petdex.crafter.run/zh/pets/kirby")
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if pack.Manifest.ID != "kirby" || pack.Assets.Sheet == "" {
+		t.Fatalf("pack = %+v assets = %+v, want kirby with sheet", pack.Manifest, pack.Assets)
+	}
+}
+
 func TestResolveCodexPetsZipURL(t *testing.T) {
 	zipBytes := buildZipBytes(t, map[string][]byte{
 		"pet.json":         []byte(`{"id":"bamboo-steward","displayName":"Bamboo Steward","spritesheetPath":"spritesheet.webp"}`),

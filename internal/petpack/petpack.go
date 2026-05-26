@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -102,7 +103,11 @@ func LoadZip(path string) (*Pack, error) {
 }
 
 func LoadURL(rawURL string) (*Pack, error) {
-	zipURL, err := resolveRemoteZipURL(strings.TrimSpace(rawURL))
+	trimmed := strings.TrimSpace(rawURL)
+	if isPetdexURL(trimmed) {
+		return loadPetdexURL(trimmed)
+	}
+	zipURL, err := resolveRemoteZipURL(trimmed)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +124,50 @@ func LoadURL(rawURL string) (*Pack, error) {
 		return nil, fmt.Errorf("无法读取远程宠物包：%s", err)
 	}
 	return LoadZipBytes(rawURL, data)
+}
+
+func loadPetdexURL(rawURL string) (*Pack, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("Petdex URL 无效：%s", err)
+	}
+	if strings.ToLower(u.Host) != "petdex.crafter.run" {
+		return nil, fmt.Errorf("not a Petdex URL")
+	}
+	installURL, slug, err := petdexInstallURL(u)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Get(installURL)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取 Petdex 安装脚本：%s", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Petdex 安装脚本读取失败：%s", resp.Status)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取 Petdex 安装脚本：%s", err)
+	}
+	files, err := downloadPetdexInstallFiles(slug, data)
+	if err != nil {
+		return nil, err
+	}
+	return loadFromSource(rawURL, memorySource{files: files})
+}
+
+func isPetdexURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	return err == nil && strings.ToLower(u.Host) == "petdex.crafter.run"
+}
+
+func petdexInstallURL(u *url.URL) (string, string, error) {
+	slug := petSlugFromPath(u.Path)
+	if slug == "" {
+		return "", "", fmt.Errorf("无法从 Petdex URL 解析宠物标识")
+	}
+	return u.ResolveReference(&url.URL{Path: "/install/" + slug}).String(), slug, nil
 }
 
 func LoadZipBytes(root string, data []byte) (*Pack, error) {
@@ -375,6 +424,25 @@ type zipSource struct {
 	root  string
 }
 
+type memorySource struct {
+	files map[string][]byte
+}
+
+func (s memorySource) readFile(path string) ([]byte, error) {
+	data, ok := s.files[path]
+	if !ok {
+		return nil, fmt.Errorf("资源不存在：%s", path)
+	}
+	return data, nil
+}
+
+func (s memorySource) existsFile(path string) error {
+	if _, ok := s.files[path]; !ok {
+		return fmt.Errorf("资源不存在：%s", path)
+	}
+	return nil
+}
+
 func newZipSource(files []*zip.File) (zipSource, error) {
 	source := zipSource{files: map[string]*zip.File{}}
 	source.root = zipRoot(files)
@@ -493,6 +561,62 @@ func resolvePetdexZipURL(pageURL string) (string, error) {
 		return "", fmt.Errorf("Petdex 页面里没有找到宠物 zip 地址")
 	}
 	return string(match[1]), nil
+}
+
+func downloadPetdexInstallFiles(slug string, script []byte) (map[string][]byte, error) {
+	urls := regexp.MustCompile(`curl\s+-fsSL\s+-o\s+"\$PET_DIR/([^"]+)"\s+'([^']+)'`).FindAllSubmatch(script, -1)
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("Petdex 安装脚本里没有找到资源地址")
+	}
+	files := map[string][]byte{}
+	for _, match := range urls {
+		name := string(match[1])
+		rawURL := string(match[2])
+		if name != remoteManifestName && name != "spritesheet.png" && name != "spritesheet.webp" {
+			continue
+		}
+		resp, err := httpClient.Get(rawURL)
+		if err != nil {
+			return nil, fmt.Errorf("无法下载 Petdex 资源 %s：%s", name, err)
+		}
+		data, readErr := readHTTPBody(resp)
+		if readErr != nil {
+			return nil, fmt.Errorf("无法下载 Petdex 资源 %s：%s", name, readErr)
+		}
+		files[name] = data
+	}
+	if _, ok := files[remoteManifestName]; !ok {
+		return nil, fmt.Errorf("Petdex 安装脚本缺少 pet.json")
+	}
+	if slug != "" {
+		data, err := normalizePetdexManifestID(slug, files[remoteManifestName])
+		if err != nil {
+			return nil, err
+		}
+		files[remoteManifestName] = data
+	}
+	return files, nil
+}
+
+func normalizePetdexManifestID(slug string, data []byte) ([]byte, error) {
+	var manifest map[string]any
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, fmt.Errorf("pet.json 解析失败：%s", err)
+	}
+	manifest["id"] = strings.ToLower(slug)
+	normalized, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, fmt.Errorf("pet.json 规范化失败：%s", err)
+	}
+	return normalized, nil
+}
+
+func readHTTPBody(resp *http.Response) ([]byte, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errors.New(resp.Status)
+	}
+	return io.ReadAll(resp.Body)
 }
 
 func resolveCodexPetsZipURL(u *url.URL) (string, error) {
