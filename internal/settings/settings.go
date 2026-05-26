@@ -13,8 +13,9 @@ import (
 const (
 	SchemaVersion = 1
 
-	DefaultHost = "127.0.0.1"
-	DefaultPort = 47321
+	DefaultPetPackPath = "https://codex-pets.net/#/pets/bamboo-steward"
+	DefaultHost        = "127.0.0.1"
+	DefaultPort        = 47321
 
 	minPort = 1024
 	maxPort = 65535
@@ -49,7 +50,7 @@ type UISettings struct {
 func Defaults() Settings {
 	return Settings{
 		SchemaVersion: SchemaVersion,
-		PetPackPath:   "",
+		PetPackPath:   DefaultPetPackPath,
 		Window: WindowSettings{
 			X: 100,
 			Y: 100,

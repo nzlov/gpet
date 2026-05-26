@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && cgo
 
 package gtk4app
 

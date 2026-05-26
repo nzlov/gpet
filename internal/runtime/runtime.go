@@ -18,6 +18,8 @@ const (
 	ActionTaskError    = "task.error"
 	ActionEmotionSet   = "emotion.set"
 	ActionUIClick      = "ui.click"
+	ActionUIDrag       = "ui.drag"
+	ActionStatePreview = "state.preview"
 
 	defaultSayDuration     = 4 * time.Second
 	defaultEmotionDuration = 3 * time.Second
@@ -58,32 +60,38 @@ type Runtime struct {
 	queue  []contracts.QueueMessage
 
 	sequence uint64
-	state    contracts.RuntimeState
-	emotion  contracts.Emotion
-	base     contracts.Emotion
-	sprite   string
+	state    contracts.SpriteAction
+	emotion  contracts.SpriteAction
+	base     contracts.SpriteAction
+	sprite   contracts.SpriteAction
 
 	task   contracts.TaskSnapshot
 	bubble contracts.BubbleSnapshot
 
-	speakingReturnState contracts.RuntimeState
+	speakingReturnState contracts.SpriteAction
 	speakingReturn      func()
 	bubbleExpiresAt     time.Time
 	emotionOverride     *emotionOverride
+	spritePreview       *spritePreview
 }
 
 type emotionOverride struct {
-	emotion   contracts.Emotion
+	emotion   contracts.SpriteAction
+	expiresAt time.Time
+}
+
+type spritePreview struct {
+	sprite    contracts.SpriteAction
 	expiresAt time.Time
 }
 
 func New(opts ...Option) *Runtime {
 	rt := &Runtime{
 		clock:    realClock{},
-		state:    contracts.RuntimeStateLoading,
-		emotion:  contracts.EmotionNeutral,
-		base:     contracts.EmotionNeutral,
-		sprite:   "idle",
+		state:    contracts.SpriteReview,
+		emotion:  contracts.SpriteIdle,
+		base:     contracts.SpriteIdle,
+		sprite:   contracts.SpriteIdle,
 		task:     contracts.TaskSnapshot{Status: contracts.TaskStatusNone},
 		sequence: 1,
 	}
@@ -95,8 +103,8 @@ func New(opts ...Option) *Runtime {
 
 func (rt *Runtime) Ready() contracts.RuntimeSnapshot {
 	rt.cancelBubble()
-	rt.setState(contracts.RuntimeStateIdle)
-	rt.setBaseEmotion(contracts.EmotionNeutral)
+	rt.setState(contracts.SpriteIdle)
+	rt.setBaseEmotion(contracts.SpriteIdle)
 	return rt.Snapshot()
 }
 
@@ -165,6 +173,11 @@ func (rt *Runtime) Step() contracts.RuntimeSnapshot {
 		rt.emotionOverride = nil
 		rt.setEmotion(rt.base)
 	}
+	if rt.spritePreview != nil && !now.Before(rt.spritePreview.expiresAt) {
+		rt.spritePreview = nil
+		rt.sprite = spriteFor(rt.state, rt.emotion)
+		rt.bump()
+	}
 	return rt.Snapshot()
 }
 
@@ -197,6 +210,10 @@ func (rt *Runtime) apply(message contracts.QueueMessage) error {
 		return rt.applyEmotionSet(message)
 	case ActionUIClick:
 		return rt.applyUIClick(message)
+	case ActionUIDrag:
+		return rt.applyUIDrag(message)
+	case ActionStatePreview:
+		return rt.applyStatePreview(message)
 	default:
 		return fmt.Errorf("unsupported runtime action %q", message.Action)
 	}
@@ -215,7 +232,7 @@ func (rt *Runtime) applySay(message contracts.QueueMessage) error {
 	rt.showBubble(text, duration, func() {
 		rt.setState(rt.returnState())
 	}, false)
-	rt.setState(contracts.RuntimeStateSpeaking)
+	rt.setState(contracts.SpriteWaving)
 	if emotion != "" {
 		rt.setBaseEmotion(emotion)
 	} else {
@@ -235,8 +252,8 @@ func (rt *Runtime) applyTaskStart(message contracts.QueueMessage) error {
 		Label:     label,
 		RequestID: message.RequestID,
 	}
-	rt.setState(contracts.RuntimeStateWorking)
-	rt.setBaseEmotion(contracts.EmotionWorking)
+	rt.setState(contracts.SpriteRunning)
+	rt.setBaseEmotion(contracts.SpriteRunning)
 	if text := stringValue(message.Payload, "text"); text != "" {
 		rt.showBubble(text, defaultSayDuration, nil, true)
 	}
@@ -266,12 +283,12 @@ func (rt *Runtime) applyTaskDone(message contracts.QueueMessage) error {
 	}
 	rt.showBubble(text, defaultSayDuration, func() {
 		rt.task = contracts.TaskSnapshot{Status: contracts.TaskStatusNone}
-		rt.setBaseEmotion(contracts.EmotionNeutral)
-		rt.setState(contracts.RuntimeStateIdle)
+		rt.setBaseEmotion(contracts.SpriteIdle)
+		rt.setState(contracts.SpriteIdle)
 		rt.bump()
 	}, false)
-	rt.setState(contracts.RuntimeStateSpeaking)
-	rt.setBaseEmotion(contracts.EmotionHappy)
+	rt.setState(contracts.SpriteWaving)
+	rt.setBaseEmotion(contracts.SpriteJumping)
 	rt.bump()
 	return nil
 }
@@ -287,12 +304,12 @@ func (rt *Runtime) applyTaskError(message contracts.QueueMessage) error {
 	}
 	rt.showBubble(text, defaultSayDuration, func() {
 		rt.task = contracts.TaskSnapshot{Status: contracts.TaskStatusNone}
-		rt.setBaseEmotion(contracts.EmotionNeutral)
-		rt.setState(contracts.RuntimeStateIdle)
+		rt.setBaseEmotion(contracts.SpriteIdle)
+		rt.setState(contracts.SpriteIdle)
 		rt.bump()
 	}, false)
-	rt.setState(contracts.RuntimeStateError)
-	rt.setBaseEmotion(contracts.EmotionError)
+	rt.setState(contracts.SpriteFailed)
+	rt.setBaseEmotion(contracts.SpriteFailed)
 	rt.bump()
 	return nil
 }
@@ -309,16 +326,51 @@ func (rt *Runtime) applyEmotionSet(message contracts.QueueMessage) error {
 }
 
 func (rt *Runtime) applyUIClick(message contracts.QueueMessage) error {
-	if rt.state == contracts.RuntimeStateWorking || rt.task.Status == contracts.TaskStatusRunning {
-		rt.setEmotion(contracts.EmotionWorking)
+	if rt.state == contracts.SpriteRunning || rt.task.Status == contracts.TaskStatusRunning {
+		rt.setEmotion(contracts.SpriteRunning)
 		return nil
 	}
 	rt.showBubble("你好", defaultClickDuration, func() {
-		rt.setBaseEmotion(contracts.EmotionNeutral)
-		rt.setState(contracts.RuntimeStateIdle)
+		rt.setBaseEmotion(contracts.SpriteIdle)
+		rt.setState(contracts.SpriteIdle)
 	}, false)
-	rt.setState(contracts.RuntimeStateSpeaking)
-	rt.setBaseEmotion(contracts.EmotionHappy)
+	rt.setState(contracts.SpriteWaving)
+	rt.setBaseEmotion(contracts.SpriteJumping)
+	return nil
+}
+
+func (rt *Runtime) applyUIDrag(message contracts.QueueMessage) error {
+	direction := stringValue(message.Payload, "direction")
+	sprite := contracts.SpriteIdle
+	switch direction {
+	case "left":
+		sprite = contracts.SpriteRunLeft
+	case "right":
+		sprite = contracts.SpriteRunRight
+	default:
+		return errors.New("ui.drag direction must be left or right")
+	}
+	rt.spritePreview = &spritePreview{
+		sprite:    sprite,
+		expiresAt: rt.clock.Now().Add(defaultClickDuration),
+	}
+	rt.sprite = sprite
+	rt.bump()
+	return nil
+}
+
+func (rt *Runtime) applyStatePreview(message contracts.QueueMessage) error {
+	sprite := stringValue(message.Payload, "sprite")
+	if !contracts.IsSpriteAction(sprite) {
+		return fmt.Errorf("unsupported preview sprite %q", sprite)
+	}
+	duration := durationValue(message.Payload, "durationMs", defaultSayDuration)
+	rt.spritePreview = &spritePreview{
+		sprite:    contracts.SpriteAction(sprite),
+		expiresAt: rt.clock.Now().Add(duration),
+	}
+	rt.sprite = contracts.SpriteAction(sprite)
+	rt.bump()
 	return nil
 }
 
@@ -354,46 +406,52 @@ func (rt *Runtime) cancelBubble() {
 	rt.speakingReturnState = ""
 }
 
-func (rt *Runtime) returnState() contracts.RuntimeState {
+func (rt *Runtime) returnState() contracts.SpriteAction {
 	if rt.task.Status == contracts.TaskStatusRunning {
-		return contracts.RuntimeStateWorking
+		return contracts.SpriteRunning
 	}
-	if rt.state == contracts.RuntimeStateLoading {
-		return contracts.RuntimeStateLoading
+	if rt.state == contracts.SpriteReview {
+		return contracts.SpriteReview
 	}
-	return contracts.RuntimeStateIdle
+	return contracts.SpriteIdle
 }
 
-func (rt *Runtime) setState(state contracts.RuntimeState) {
+func (rt *Runtime) setState(state contracts.SpriteAction) {
 	if rt.state == state {
 		return
 	}
 	rt.state = state
-	rt.sprite = spriteFor(state, rt.emotion)
+	if rt.spritePreview == nil {
+		rt.sprite = spriteFor(state, rt.emotion)
+	}
 	rt.bump()
 }
 
-func (rt *Runtime) setBaseEmotion(emotion contracts.Emotion) {
+func (rt *Runtime) setBaseEmotion(emotion contracts.SpriteAction) {
 	if emotion == "" {
-		emotion = contracts.EmotionNeutral
+		emotion = contracts.SpriteIdle
 	}
 	rt.base = emotion
 	if rt.emotionOverride == nil {
 		rt.setEmotion(emotion)
 		return
 	}
-	rt.sprite = spriteFor(rt.state, rt.emotion)
+	if rt.spritePreview == nil {
+		rt.sprite = spriteFor(rt.state, rt.emotion)
+	}
 }
 
-func (rt *Runtime) setEmotion(emotion contracts.Emotion) {
+func (rt *Runtime) setEmotion(emotion contracts.SpriteAction) {
 	if emotion == "" {
-		emotion = contracts.EmotionNeutral
+		emotion = contracts.SpriteIdle
 	}
 	if rt.emotion == emotion {
 		return
 	}
 	rt.emotion = emotion
-	rt.sprite = spriteFor(rt.state, emotion)
+	if rt.spritePreview == nil {
+		rt.sprite = spriteFor(rt.state, emotion)
+	}
 	rt.bump()
 }
 
@@ -401,22 +459,32 @@ func (rt *Runtime) bump() {
 	rt.sequence++
 }
 
-func spriteFor(state contracts.RuntimeState, emotion contracts.Emotion) string {
+func spriteFor(state contracts.SpriteAction, emotion contracts.SpriteAction) contracts.SpriteAction {
 	switch {
-	case emotion == contracts.EmotionHappy:
-		return "happy"
-	case emotion == contracts.EmotionWorking:
-		return "working"
-	case emotion == contracts.EmotionError:
-		return "error"
-	case emotion == contracts.EmotionSleeping || state == contracts.RuntimeStateSleeping:
-		return "sleeping"
-	case state == contracts.RuntimeStateWorking:
-		return "working"
-	case state == contracts.RuntimeStateError:
-		return "error"
+	case state == contracts.SpriteReview:
+		return contracts.SpriteReview
+	case emotion == contracts.SpriteJumping:
+		if state == contracts.SpriteWaving {
+			return contracts.SpriteWaving
+		}
+		return contracts.SpriteJumping
+	case emotion == contracts.SpriteRunning:
+		if state == contracts.SpriteWaving {
+			return contracts.SpriteReview
+		}
+		return contracts.SpriteRunning
+	case emotion == contracts.SpriteFailed:
+		return contracts.SpriteFailed
+	case emotion == contracts.SpriteWaiting || state == contracts.SpriteWaiting:
+		return contracts.SpriteWaiting
+	case state == contracts.SpriteWaving:
+		return contracts.SpriteWaving
+	case state == contracts.SpriteRunning:
+		return contracts.SpriteRunning
+	case state == contracts.SpriteFailed:
+		return contracts.SpriteFailed
 	default:
-		return "idle"
+		return contracts.SpriteIdle
 	}
 }
 
@@ -465,7 +533,7 @@ func durationValue(payload map[string]any, key string, fallback time.Duration) t
 	return duration
 }
 
-func optionalEmotion(payload map[string]any, key string) (contracts.Emotion, error) {
+func optionalEmotion(payload map[string]any, key string) (contracts.SpriteAction, error) {
 	value := stringValue(payload, key)
 	if value == "" {
 		return "", nil
@@ -473,7 +541,7 @@ func optionalEmotion(payload map[string]any, key string) (contracts.Emotion, err
 	return parseEmotion(value)
 }
 
-func requiredEmotion(payload map[string]any, key string) (contracts.Emotion, error) {
+func requiredEmotion(payload map[string]any, key string) (contracts.SpriteAction, error) {
 	value := stringValue(payload, key)
 	if value == "" {
 		return "", fmt.Errorf("%s is required", key)
@@ -481,16 +549,9 @@ func requiredEmotion(payload map[string]any, key string) (contracts.Emotion, err
 	return parseEmotion(value)
 }
 
-func parseEmotion(value string) (contracts.Emotion, error) {
-	emotion := contracts.Emotion(value)
-	switch emotion {
-	case contracts.EmotionNeutral,
-		contracts.EmotionHappy,
-		contracts.EmotionWorking,
-		contracts.EmotionError,
-		contracts.EmotionSleeping:
-		return emotion, nil
-	default:
+func parseEmotion(value string) (contracts.SpriteAction, error) {
+	if !contracts.IsSpriteAction(value) {
 		return "", fmt.Errorf("unsupported emotion %q", value)
 	}
+	return contracts.SpriteAction(value), nil
 }

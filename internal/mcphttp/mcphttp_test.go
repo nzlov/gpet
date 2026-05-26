@@ -130,6 +130,7 @@ func TestToolsListIncludesActionsAndStateTool(t *testing.T) {
 		actionTaskDone,
 		actionTaskError,
 		actionEmotionSet,
+		actionStatePreview,
 		toolStateGet,
 	} {
 		if !names[name] {
@@ -217,6 +218,23 @@ func TestToolsListIncludesInputSchemaDescriptions(t *testing.T) {
 		t.Fatalf("emotion description = %#v", emotionProperty["description"])
 	}
 
+	previewTool, ok := tools[actionStatePreview]
+	if !ok {
+		t.Fatalf("missing tool %q", actionStatePreview)
+	}
+	previewProps, ok := previewTool.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("preview properties = %#v", previewTool.InputSchema["properties"])
+	}
+	spriteProperty, ok := previewProps["sprite"].(map[string]any)
+	if !ok {
+		t.Fatalf("preview sprite property = %#v", previewProps["sprite"])
+	}
+	spriteEnum, ok := spriteProperty["enum"].([]any)
+	if !ok || len(spriteEnum) != 9 {
+		t.Fatalf("preview sprite enum = %#v", spriteProperty["enum"])
+	}
+
 	stateTool, ok := tools[toolStateGet]
 	if !ok {
 		t.Fatalf("missing tool %q", toolStateGet)
@@ -248,7 +266,7 @@ func TestToolsCallStateGetReturnsSnapshot(t *testing.T) {
 	}
 	var snapshot contracts.RuntimeSnapshot
 	decodeJSON(t, []byte(response.Result.Content[0].Text), &snapshot)
-	if snapshot.State != contracts.RuntimeStateIdle || snapshot.QueueDepth != 2 {
+	if snapshot.State != contracts.SpriteIdle || snapshot.QueueDepth != 2 {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 }
@@ -283,10 +301,32 @@ func TestToolsCallQueuesActionAndPreservesSourceAndRequestID(t *testing.T) {
 	}
 }
 
+func TestToolsCallStatePreviewQueuesPreviewAction(t *testing.T) {
+	server, rt := newTestServer(t)
+
+	rec := postRPC(server, "Bearer secret-token", `{"jsonrpc":"2.0","id":"preview-1","method":"tools/call","params":{"name":"state.preview","arguments":{"sprite":"run_left","durationMs":1500}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if len(rt.enqueued) != 1 {
+		t.Fatalf("enqueued = %d, want 1", len(rt.enqueued))
+	}
+	msg := rt.enqueued[0]
+	if msg.Action != actionStatePreview {
+		t.Fatalf("action = %q, want %q", msg.Action, actionStatePreview)
+	}
+	if got := msg.Payload["sprite"]; got != "run_left" {
+		t.Fatalf("sprite = %#v, want run_left", got)
+	}
+	if got := msg.Payload["durationMs"]; got != 1500 {
+		t.Fatalf("durationMs = %#v, want 1500", got)
+	}
+}
+
 func TestToolsCallAppliesDefaultsAndFallbackSource(t *testing.T) {
 	server, rt := newTestServer(t)
 
-	rec := postRPC(server, "Bearer secret-token", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"emotion.set","arguments":{"emotion":"happy"}}}`)
+	rec := postRPC(server, "Bearer secret-token", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"emotion.set","arguments":{"emotion":"jumping"}}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
@@ -406,8 +446,8 @@ func newTestServer(t *testing.T) (*Server, *stubRuntime) {
 	t.Helper()
 	rt := &stubRuntime{
 		snapshot: contracts.RuntimeSnapshot{
-			State:      contracts.RuntimeStateIdle,
-			Emotion:    contracts.EmotionNeutral,
+			State:      contracts.SpriteIdle,
+			Emotion:    contracts.SpriteIdle,
 			Task:       contracts.TaskSnapshot{Status: contracts.TaskStatusNone},
 			QueueDepth: 2,
 		},

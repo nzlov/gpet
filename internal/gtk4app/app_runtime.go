@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -60,22 +61,25 @@ func NewRuntimeApp(settingsPath string, appSettings settings.Settings, pack *pet
 
 func (a *RuntimeApp) SetSnapshotSink(fn func(contracts.RuntimeSnapshot)) {
 	a.onSnapshot = fn
+	if fn != nil {
+		fn(a.Snapshot())
+	}
 }
 
 func (a *RuntimeApp) Ready() contracts.RuntimeSnapshot {
 	a.runtimeMu.Lock()
-	defer a.runtimeMu.Unlock()
-
 	snapshot := a.runtime.Ready()
+	a.runtimeMu.Unlock()
+
 	a.emitSnapshot(snapshot)
 	return snapshot
 }
 
 func (a *RuntimeApp) Step() contracts.RuntimeSnapshot {
 	a.runtimeMu.Lock()
-	defer a.runtimeMu.Unlock()
-
 	snapshot := a.runtime.Step()
+	a.runtimeMu.Unlock()
+
 	a.emitSnapshot(snapshot)
 	return snapshot
 }
@@ -90,10 +94,14 @@ func (a *RuntimeApp) Click() (contracts.RuntimeSnapshot, error) {
 	return a.enqueueUI(gpetruntime.ActionUIClick, nil)
 }
 
+func (a *RuntimeApp) Drag(direction string) (contracts.RuntimeSnapshot, error) {
+	return a.enqueueUI(gpetruntime.ActionUIDrag, map[string]any{"direction": direction})
+}
+
 func (a *RuntimeApp) SettingsSummary() SettingsSummary {
 	petPackPath := a.settings.PetPackPath
 	if petPackPath == "" {
-		petPackPath = "内置默认宠物包"
+		petPackPath = settings.DefaultPetPackPath
 	}
 
 	summary := SettingsSummary{
@@ -137,6 +145,9 @@ func (a *RuntimeApp) ReloadPetPack() (SettingsSummary, error) {
 func (a *RuntimeApp) SaveSettings(request SaveSettingsRequest) (SettingsSummary, error) {
 	nextSettings := a.settings
 	nextSettings.PetPackPath = strings.TrimSpace(request.PetPackPath)
+	if nextSettings.PetPackPath == "" {
+		nextSettings.PetPackPath = settings.DefaultPetPackPath
+	}
 	if strings.TrimSpace(request.MCPHost) != "" {
 		nextSettings.HTTP.Host = strings.TrimSpace(request.MCPHost)
 	}
@@ -151,19 +162,11 @@ func (a *RuntimeApp) SaveSettings(request SaveSettingsRequest) (SettingsSummary,
 	}
 	nextSettings.UI.AlwaysOnTop = request.AlwaysOnTop
 
-	if nextSettings.PetPackPath != "" {
-		pack, err := petpack.Load(nextSettings.PetPackPath)
-		if err != nil {
-			return a.SettingsSummary(), err
-		}
-		a.petPack = pack
-	} else {
-		pack, err := petpack.LoadDefault()
-		if err != nil {
-			return a.SettingsSummary(), err
-		}
-		a.petPack = pack
+	pack, err := petpack.Load(nextSettings.PetPackPath)
+	if err != nil {
+		return a.SettingsSummary(), err
 	}
+	a.petPack = pack
 
 	oldHTTP := a.settings.HTTP
 	a.settings = nextSettings
@@ -182,15 +185,16 @@ func (a *RuntimeApp) SaveSettings(request SaveSettingsRequest) (SettingsSummary,
 
 func (a *RuntimeApp) Enqueue(message contracts.QueueMessage) error {
 	a.runtimeMu.Lock()
-	defer a.runtimeMu.Unlock()
 
 	if err := a.runtime.Enqueue(message); err != nil {
+		a.runtimeMu.Unlock()
 		return err
 	}
 	if err := a.runtime.ProcessAll(); err != nil {
+		a.runtimeMu.Unlock()
 		return err
 	}
-	a.emitSnapshot(a.runtime.Snapshot())
+	a.runtimeMu.Unlock()
 	return nil
 }
 
@@ -252,9 +256,35 @@ func (a *RuntimeApp) PetPackName() string {
 	return strings.TrimSpace(a.petPack.Manifest.Name)
 }
 
-func (a *RuntimeApp) enqueueUI(action string, payload map[string]any) (contracts.RuntimeSnapshot, error) {
+func (a *RuntimeApp) SpritePath(key string) string {
 	a.runtimeMu.Lock()
 	defer a.runtimeMu.Unlock()
+
+	if a.petPack == nil {
+		return ""
+	}
+	relative := petpack.ResolveSprite(a.petPack.Assets, key)
+	if relative == "" {
+		return ""
+	}
+	if filepath.IsAbs(relative) {
+		return relative
+	}
+	return filepath.Join(a.petPack.Root, filepath.FromSlash(relative))
+}
+
+func (a *RuntimeApp) SpriteSheet() ([]byte, error) {
+	a.runtimeMu.Lock()
+	defer a.runtimeMu.Unlock()
+
+	if a.petPack == nil || a.petPack.Assets.Sheet == "" {
+		return nil, nil
+	}
+	return a.petPack.ReadAsset(a.petPack.Assets.Sheet)
+}
+
+func (a *RuntimeApp) enqueueUI(action string, payload map[string]any) (contracts.RuntimeSnapshot, error) {
+	a.runtimeMu.Lock()
 
 	now := time.Now().UTC()
 	message := contracts.QueueMessage{
@@ -267,12 +297,18 @@ func (a *RuntimeApp) enqueueUI(action string, payload map[string]any) (contracts
 		ReceivedAt: now,
 	}
 	if err := a.runtime.Enqueue(message); err != nil {
-		return a.runtime.Snapshot(), err
+		snapshot := a.runtime.Snapshot()
+		a.runtimeMu.Unlock()
+		return snapshot, err
 	}
 	if err := a.runtime.ProcessAll(); err != nil {
-		return a.runtime.Snapshot(), err
+		snapshot := a.runtime.Snapshot()
+		a.runtimeMu.Unlock()
+		return snapshot, err
 	}
 	snapshot := a.runtime.Snapshot()
+	a.runtimeMu.Unlock()
+
 	a.emitSnapshot(snapshot)
 	return snapshot, nil
 }

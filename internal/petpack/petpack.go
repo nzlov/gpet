@@ -7,17 +7,24 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
+
+	"gpet/internal/contracts"
 )
 
 const manifestName = "gpet.json"
+const remoteManifestName = "pet.json"
 
 var (
 	idPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$`)
 	versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	httpClient     = &http.Client{Timeout: 10 * time.Second}
 )
 
 // Pack is a validated GPet/Codex pet pack.
@@ -25,6 +32,7 @@ type Pack struct {
 	Root     string
 	Manifest Manifest
 	Assets   Assets
+	source   packSource
 }
 
 // Manifest is the normalized gpet.json contract.
@@ -51,10 +59,14 @@ type Assets struct {
 	Sprites   map[string]string
 	Sounds    map[string]string
 	Thumbnail string
+	Sheet     string
 }
 
 // Load loads a pet pack from a directory or zip file path.
 func Load(path string) (*Pack, error) {
+	if isRemoteURL(path) {
+		return LoadURL(path)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("宠物包不存在：%s", path)
@@ -66,15 +78,6 @@ func Load(path string) (*Pack, error) {
 		return LoadZip(path)
 	}
 	return nil, fmt.Errorf("宠物包格式不支持：%s", path)
-}
-
-// LoadDefault loads the built-in default pet pack from assets/pets/default.
-func LoadDefault() (*Pack, error) {
-	root, err := findDefaultRoot()
-	if err != nil {
-		return nil, err
-	}
-	return LoadDir(root)
 }
 
 // LoadDir loads a pet pack from a directory.
@@ -98,34 +101,115 @@ func LoadZip(path string) (*Pack, error) {
 	return loadFromSource(path, source)
 }
 
-func loadFromSource(root string, source packSource) (*Pack, error) {
-	data, err := source.readFile(manifestName)
-	if err != nil {
-		return nil, fmt.Errorf("缺少宠物包清单 gpet.json")
-	}
-
-	var manifest Manifest
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&manifest); err != nil {
-		return nil, fmt.Errorf("gpet.json 解析失败：%s", err)
-	}
-
-	if manifest.Author == "" {
-		manifest.Author = ""
-	}
-	if manifest.Sounds == nil {
-		manifest.Sounds = map[string]string{}
-	}
-
-	assets, err := validateManifest(manifest, source)
+func LoadURL(rawURL string) (*Pack, error) {
+	zipURL, err := resolveRemoteZipURL(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, err
 	}
+	resp, err := httpClient.Get(zipURL)
+	if err != nil {
+		return nil, fmt.Errorf("无法下载远程宠物包：%s", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("远程宠物包下载失败：%s", resp.Status)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取远程宠物包：%s", err)
+	}
+	return LoadZipBytes(rawURL, data)
+}
 
+func LoadZipBytes(root string, data []byte) (*Pack, error) {
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("无法读取远程宠物包 zip：%s", err)
+	}
+	source, err := newZipSource(reader.File)
+	if err != nil {
+		return nil, err
+	}
+	return loadFromSource(root, source)
+}
+
+func loadFromSource(root string, source packSource) (*Pack, error) {
+	data, err := source.readFile(manifestName)
+	if err == nil {
+		var manifest Manifest
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		if err := decoder.Decode(&manifest); err != nil {
+			return nil, fmt.Errorf("gpet.json 解析失败：%s", err)
+		}
+
+		if manifest.Author == "" {
+			manifest.Author = ""
+		}
+		if manifest.Sounds == nil {
+			manifest.Sounds = map[string]string{}
+		}
+
+		assets, err := validateManifest(manifest, source)
+		if err != nil {
+			return nil, err
+		}
+
+		return &Pack{
+			Root:     root,
+			Manifest: manifest,
+			Assets:   assets,
+			source:   source,
+		}, nil
+	}
+	data, err = source.readFile(remoteManifestName)
+	if err != nil {
+		return nil, fmt.Errorf("缺少宠物包清单 gpet.json")
+	}
+	return loadRemoteManifest(root, source, data)
+}
+
+type remoteManifest struct {
+	ID              string `json:"id"`
+	DisplayName     string `json:"displayName"`
+	Description     string `json:"description"`
+	SpritesheetPath string `json:"spritesheetPath"`
+}
+
+func loadRemoteManifest(root string, source packSource, data []byte) (*Pack, error) {
+	var manifest remoteManifest
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&manifest); err != nil {
+		return nil, fmt.Errorf("pet.json 解析失败：%s", err)
+	}
+	if !idPattern.MatchString(manifest.ID) {
+		return nil, fmt.Errorf("pet.json id 必须匹配 [a-z0-9][a-z0-9._-]{1,62}[a-z0-9]")
+	}
+	if strings.TrimSpace(manifest.DisplayName) == "" {
+		return nil, fmt.Errorf("pet.json displayName 不能为空")
+	}
+	sheet, err := validateSpriteSheet(source, manifest.SpritesheetPath)
+	if err != nil {
+		return nil, err
+	}
+	packManifest := Manifest{
+		SchemaVersion: 1,
+		ID:            manifest.ID,
+		Name:          manifest.DisplayName,
+		Author:        "",
+		Version:       "1.0.0",
+		Size:          Size{Width: 192, Height: 208},
+		Sprites:       map[string]string{},
+		Sounds:        map[string]string{},
+	}
 	return &Pack{
 		Root:     root,
-		Manifest: manifest,
-		Assets:   assets,
+		Manifest: packManifest,
+		Assets: Assets{
+			Sprites: map[string]string{},
+			Sounds:  map[string]string{},
+			Sheet:   sheet,
+		},
+		source: source,
 	}, nil
 }
 
@@ -160,7 +244,8 @@ func validateManifest(manifest Manifest, source packSource) (Assets, error) {
 		Sounds:  map[string]string{},
 	}
 
-	for _, name := range []string{"idle", "happy", "working", "error"} {
+	for _, action := range contracts.SpriteActions {
+		name := string(action)
 		path, ok := manifest.Sprites[name]
 		if !ok || path == "" {
 			return Assets{}, fmt.Errorf("缺少必需贴图 sprites.%s", name)
@@ -170,14 +255,6 @@ func validateManifest(manifest Manifest, source packSource) (Assets, error) {
 			return Assets{}, fmt.Errorf("sprites.%s %w", name, err)
 		}
 		assets.Sprites[name] = validPath
-	}
-
-	if path := manifest.Sprites["sleeping"]; path != "" {
-		validPath, err := validateResource(source, path, ".png")
-		if err != nil {
-			return Assets{}, fmt.Errorf("sprites.sleeping %w", err)
-		}
-		assets.Sprites["sleeping"] = validPath
 	}
 
 	if path := manifest.Sounds["click"]; path != "" {
@@ -199,6 +276,20 @@ func validateManifest(manifest Manifest, source packSource) (Assets, error) {
 	return assets, nil
 }
 
+func ResolveSprite(assets Assets, key string) string {
+	if !contracts.IsSpriteAction(key) {
+		return ""
+	}
+	return assets.Sprites[key]
+}
+
+func (p *Pack) ReadAsset(path string) ([]byte, error) {
+	if p == nil || p.source == nil {
+		return nil, fmt.Errorf("宠物包资源不可用")
+	}
+	return p.source.readFile(path)
+}
+
 func validateResource(source packSource, path string, wantExt string) (string, error) {
 	clean, err := cleanResourcePath(path)
 	if err != nil {
@@ -206,6 +297,22 @@ func validateResource(source packSource, path string, wantExt string) (string, e
 	}
 	if !strings.EqualFold(filepath.Ext(clean), wantExt) {
 		return "", fmt.Errorf("扩展名必须为 %s", strings.ToUpper(strings.TrimPrefix(wantExt, ".")))
+	}
+	if err := source.existsFile(clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+func validateSpriteSheet(source packSource, path string) (string, error) {
+	clean, err := cleanResourcePath(path)
+	if err != nil {
+		return "", err
+	}
+	switch strings.ToLower(filepath.Ext(clean)) {
+	case ".png", ".webp":
+	default:
+		return "", fmt.Errorf("扩展名必须为 PNG 或 WEBP")
 	}
 	if err := source.existsFile(clean); err != nil {
 		return "", err
@@ -234,24 +341,6 @@ func cleanResourcePath(path string) (string, error) {
 		return "", fmt.Errorf("路径必须使用普通相对路径")
 	}
 	return clean, nil
-}
-
-func findDefaultRoot() (string, error) {
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("无法定位默认宠物包：%s", err)
-	}
-	for dir := wd; ; dir = filepath.Dir(dir) {
-		candidate := filepath.Join(dir, "assets", "pets", "default")
-		if info, err := os.Stat(filepath.Join(candidate, manifestName)); err == nil && !info.IsDir() {
-			return candidate, nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-	}
-	return "", fmt.Errorf("默认宠物包不存在")
 }
 
 type packSource interface {
@@ -356,4 +445,106 @@ func (s zipSource) existsFile(path string) error {
 		return fmt.Errorf("资源不能是目录：%s", path)
 	}
 	return nil
+}
+
+func isRemoteURL(path string) bool {
+	u, err := url.Parse(strings.TrimSpace(path))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func resolveRemoteZipURL(rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("宠物包 URL 无效：%s", err)
+	}
+	return resolveRemoteZipURLFromParsed(u)
+}
+
+func resolveRemoteZipURLFromParsed(u *url.URL) (string, error) {
+	host := strings.ToLower(u.Host)
+	switch host {
+	case "petdex.crafter.run":
+		return resolvePetdexZipURL(u.String())
+	case "codex-pets.net":
+		return resolveCodexPetsZipURL(u)
+	default:
+		if strings.Contains(u.Fragment, "/pets/") {
+			return resolveCodexPetsZipURL(u)
+		}
+		return "", fmt.Errorf("暂不支持的远程宠物站点：%s", u.Host)
+	}
+}
+
+func resolvePetdexZipURL(pageURL string) (string, error) {
+	resp, err := httpClient.Get(pageURL)
+	if err != nil {
+		return "", fmt.Errorf("无法读取 Petdex 页面：%s", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("Petdex 页面读取失败：%s", resp.Status)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("无法读取 Petdex 页面：%s", err)
+	}
+	match := regexp.MustCompile(`"zipUrl":"([^"]+\.zip[^"]*)"`).FindSubmatch(data)
+	if len(match) != 2 {
+		return "", fmt.Errorf("Petdex 页面里没有找到宠物 zip 地址")
+	}
+	return string(match[1]), nil
+}
+
+func resolveCodexPetsZipURL(u *url.URL) (string, error) {
+	slug := codexPetsSlug(u)
+	if slug == "" {
+		return "", fmt.Errorf("无法从 Codex Pets URL 解析宠物标识")
+	}
+	apiURL := u.ResolveReference(&url.URL{Path: "/api/pets/" + slug}).String()
+	resp, err := httpClient.Get(apiURL)
+	if err != nil {
+		return "", fmt.Errorf("无法读取 Codex Pets 宠物数据：%s", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("Codex Pets 宠物数据读取失败：%s", resp.Status)
+	}
+	var payload struct {
+		Pet struct {
+			DownloadURL string `json:"downloadUrl"`
+		} `json:"pet"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", fmt.Errorf("Codex Pets 宠物数据解析失败：%s", err)
+	}
+	if payload.Pet.DownloadURL == "" {
+		return "", fmt.Errorf("Codex Pets 宠物数据缺少下载地址")
+	}
+	downloadURL, err := url.Parse(payload.Pet.DownloadURL)
+	if err != nil {
+		return "", fmt.Errorf("Codex Pets 下载地址无效：%s", err)
+	}
+	return u.ResolveReference(downloadURL).String(), nil
+}
+
+func codexPetsSlug(u *url.URL) string {
+	fragment := strings.TrimPrefix(u.Fragment, "/")
+	if slug := petSlugFromPath(fragment); slug != "" {
+		return slug
+	}
+	return petSlugFromPath(u.Path)
+}
+
+func petSlugFromPath(path string) string {
+	trimmed := strings.Trim(path, "/")
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "pets" && parts[i+1] != "" {
+			return parts[i+1]
+		}
+	}
+	return ""
 }

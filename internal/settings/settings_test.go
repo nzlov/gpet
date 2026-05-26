@@ -25,6 +25,9 @@ func TestLoadMissingFileReturnsDefaultsWithGeneratedToken(t *testing.T) {
 	if loaded.HTTP.Port != DefaultPort {
 		t.Fatalf("port = %d, want %d", loaded.HTTP.Port, DefaultPort)
 	}
+	if loaded.PetPackPath != DefaultPetPackPath {
+		t.Fatalf("petPackPath = %q, want %q", loaded.PetPackPath, DefaultPetPackPath)
+	}
 	if loaded.Window.X != 100 || loaded.Window.Y != 100 {
 		t.Fatalf("window = %#v, want x=100 y=100", loaded.Window)
 	}
@@ -71,7 +74,7 @@ func TestLoadParseFailurePreservesFileAndReturnsDefaults(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() error = nil, want parse error")
 	}
-	if loaded.SchemaVersion != SchemaVersion || loaded.HTTP.Host != DefaultHost || loaded.HTTP.Port != DefaultPort {
+	if loaded.SchemaVersion != SchemaVersion || loaded.HTTP.Host != DefaultHost || loaded.HTTP.Port != DefaultPort || loaded.PetPackPath != DefaultPetPackPath {
 		t.Fatalf("loaded defaults = %#v", loaded)
 	}
 	requireToken(t, loaded.HTTP.Token)

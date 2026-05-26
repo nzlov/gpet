@@ -3,6 +3,7 @@ package gtk4app
 /*
 #cgo pkg-config: gtk4 x11
 #include <gtk/gtk.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gdk/x11/gdkx.h>
 #include <X11/Xlib.h>
 #include <stdint.h>
@@ -112,6 +113,69 @@ static GtkWidget* gpet_bubble_label_new() {
 
 static void gpet_popover_set_offset(GtkPopover *popover, int x, int y) {
 	gtk_popover_set_offset(popover, x, y);
+}
+
+static GdkPixbuf* gpet_load_pixbuf(const char *path) {
+	GError *error = NULL;
+	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, &error);
+	if (pixbuf == NULL) {
+		if (error != NULL) {
+			g_error_free(error);
+		}
+		return NULL;
+	}
+	return pixbuf;
+}
+
+static GdkPixbuf* gpet_load_pixbuf_bytes(const unsigned char *data, gsize len) {
+	GInputStream *stream = g_memory_input_stream_new_from_data(data, len, NULL);
+	GError *error = NULL;
+	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_stream(stream, NULL, &error);
+	g_object_unref(stream);
+	if (pixbuf == NULL) {
+		if (error != NULL) {
+			g_error_free(error);
+		}
+		return NULL;
+	}
+	return pixbuf;
+}
+
+static GdkPixbuf* gpet_pixbuf_sub_frame(GdkPixbuf *pixbuf, int src_x, int src_y, int src_w, int src_h) {
+	if (pixbuf == NULL ||
+		src_x < 0 || src_y < 0 || src_w <= 0 || src_h <= 0 ||
+		src_x + src_w > gdk_pixbuf_get_width(pixbuf) ||
+		src_y + src_h > gdk_pixbuf_get_height(pixbuf)) {
+		return NULL;
+	}
+	return gdk_pixbuf_new_subpixbuf(pixbuf, src_x, src_y, src_w, src_h);
+}
+
+static gboolean gpet_draw_cached_pixbuf(cairo_t *cr, GdkPixbuf *pixbuf, double x, double y, double width, double height) {
+	if (pixbuf == NULL) {
+		return FALSE;
+	}
+
+	GdkPixbuf *scaled = gdk_pixbuf_scale_simple(
+		pixbuf,
+		(int)width,
+		(int)height,
+		GDK_INTERP_BILINEAR
+	);
+	if (scaled == NULL) {
+		return FALSE;
+	}
+
+	gdk_cairo_set_source_pixbuf(cr, scaled, x, y);
+	cairo_paint(cr);
+	g_object_unref(scaled);
+	return TRUE;
+}
+
+static void gpet_unref_pixbuf(GdkPixbuf *pixbuf) {
+	if (pixbuf != NULL) {
+		g_object_unref(pixbuf);
+	}
 }
 
 static void gpet_show_popover(GtkPopover *popover) {
@@ -234,6 +298,7 @@ import (
 	"os"
 	"runtime/cgo"
 	"strconv"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -250,8 +315,8 @@ type HostConfig struct {
 func DefaultHostConfig() HostConfig {
 	return HostConfig{
 		Title:         "gpet GTK4 Host",
-		Width:         220,
-		Height:        220,
+		Width:         200,
+		Height:        210,
 		FrameInterval: 16,
 	}
 }
@@ -277,18 +342,24 @@ type DesktopHost struct {
 	stateLabel   *C.GtkWidget
 	alwaysOnTop  *C.GtkWidget
 
-	snapshot   contracts.RuntimeSnapshot
-	lastTick   time.Time
-	phase      float64
-	press      float64
-	pressX     float64
-	pressY     float64
-	dragged    bool
-	menuX      float64
-	menuY      float64
-	tickSource C.guint
-	closed     bool
-	mainThread chan func()
+	snapshot         contracts.RuntimeSnapshot
+	lastTick         time.Time
+	phase            float64
+	animationElapsed float64
+	animationFrame   int
+	currentSprite    contracts.SpriteAction
+	press            float64
+	pressX           float64
+	pressY           float64
+	dragged          bool
+	menuX            float64
+	menuY            float64
+	tickSource       C.guint
+	closed           bool
+	mainThread       chan func()
+	spriteMu         sync.Mutex
+	spriteCache      map[string]*C.GdkPixbuf
+	sheetFrames      map[string][]*C.GdkPixbuf
 }
 
 func hostFromUserData(userData C.gpointer) *DesktopHost {
@@ -320,6 +391,9 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	h.menuPopover = h.buildMenuPopover()
 	h.bubblePopover = h.buildBubblePopover()
 	h.settingsWindow = h.buildSettingsWindow()
+	if err := h.prepareSpriteFrames(); err != nil {
+		log.Printf("sprite cache warning: %v", err)
+	}
 	if h.app.settings.UI.ShowTray {
 		h.startTray()
 	}
@@ -391,6 +465,7 @@ func (h *DesktopHost) Tick() bool {
 	}
 
 	h.snapshot = h.app.Step()
+	h.advanceAnimation(elapsed)
 	h.syncBubblePopover()
 	C.gtk_widget_queue_draw(h.area)
 	return true
@@ -414,7 +489,14 @@ func (h *DesktopHost) OnDragBegin(startX, startY float64, gesture *C.GtkGestureD
 	C.gpet_window_begin_move(h.window, gesture, C.double(startX), C.double(startY))
 }
 
-func (h *DesktopHost) OnDragEnd() {
+func (h *DesktopHost) OnDragEnd(offsetX float64) {
+	direction := "right"
+	if offsetX < 0 {
+		direction = "left"
+	}
+	if _, err := h.app.Drag(direction); err != nil {
+		log.Printf("ui drag failed: %v", err)
+	}
 	var x C.int
 	var y C.int
 	if C.gpet_window_get_x11_position(h.window, &x, &y) == C.TRUE {
@@ -453,6 +535,7 @@ func (h *DesktopHost) Shutdown() bool {
 	if err := h.app.ShutdownMCPServer(ctx); err != nil {
 		log.Printf("mcp shutdown warning: %v", err)
 	}
+	h.clearSpriteCache()
 	if h.tray != nil {
 		h.tray.Close()
 		h.tray = nil
@@ -480,10 +563,12 @@ func (h *DesktopHost) Shutdown() bool {
 }
 
 func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
-	h.snapshot = snapshot
-	if !h.closed && h.area != nil {
-		C.gtk_widget_queue_draw(h.area)
-	}
+	h.enqueueMainThread(func() {
+		h.snapshot = snapshot
+		if !h.closed && h.area != nil {
+			C.gtk_widget_queue_draw(h.area)
+		}
+	})
 }
 
 func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
@@ -500,6 +585,12 @@ func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
 	C.cairo_set_operator(cr, C.CAIRO_OPERATOR_OVER)
 
 	squash := h.press
+	if h.drawSprite(cr, cx, cy, w, ht, bodyRadius, size) {
+		if h.press > 0 {
+			drawPressFeedback(cr, h.pressX, h.pressY, h.press)
+		}
+		return
+	}
 	drawShadow(cr, cx, ht*0.82, bodyRadius*(1.0+squash*0.08), size*0.045)
 	drawTail(cr, cx+bodyRadius*0.82, cy-bodyRadius*0.08, size*0.075, h.phase)
 	drawEar(cr, cx-bodyRadius*0.43, cy-bodyRadius*0.86, size*0.085, h.phase)
@@ -508,6 +599,224 @@ func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
 	drawFace(cr, cx, cy-bodyRadius*0.06, bodyRadius, squash)
 	if h.press > 0 {
 		drawPressFeedback(cr, h.pressX, h.pressY, h.press)
+	}
+}
+
+func (h *DesktopHost) advanceAnimation(elapsed float64) {
+	sprite := h.snapshot.Sprite
+	if sprite != h.currentSprite {
+		h.currentSprite = sprite
+		h.animationElapsed = 0
+		h.animationFrame = 0
+		return
+	}
+	frames := spriteFrameCount(sprite)
+	if frames <= 1 {
+		h.animationFrame = 0
+		h.animationElapsed = 0
+		return
+	}
+	h.animationElapsed += elapsed
+	frameDuration := spriteFrameDuration(sprite)
+	for h.animationElapsed >= frameDuration {
+		h.animationElapsed -= frameDuration
+		h.animationFrame = (h.animationFrame + 1) % frames
+	}
+}
+
+func (h *DesktopHost) drawSprite(cr *C.cairo_t, cx, cy, width, height, bodyRadius, size float64) bool {
+	if h.drawSpriteSheet(cr, width, height) {
+		return true
+	}
+	pixbuf := h.cachedSprite(string(h.snapshot.Sprite))
+	if pixbuf == nil {
+		return false
+	}
+	spriteSize := bodyRadius * 2.35
+	left := cx - spriteSize*0.5
+	top := cy - spriteSize*0.60
+	return C.gpet_draw_cached_pixbuf(cr, pixbuf, C.double(left), C.double(top), C.double(spriteSize), C.double(spriteSize)) == C.TRUE
+}
+
+func (h *DesktopHost) drawSpriteSheet(cr *C.cairo_t, width, height float64) bool {
+	h.spriteMu.Lock()
+	frames := h.sheetFrames[string(h.snapshot.Sprite)]
+	h.spriteMu.Unlock()
+	if len(frames) == 0 {
+		return false
+	}
+	spriteW := 192
+	spriteH := 208
+	frame := h.animationFrame % len(frames)
+	scale := math.Min(width/float64(spriteW), height/float64(spriteH))
+	drawW := float64(spriteW) * scale
+	drawH := float64(spriteH) * scale
+	left := (width - drawW) * 0.5
+	top := (height - drawH) * 0.5
+	return C.gpet_draw_cached_pixbuf(cr, frames[frame], C.double(left), C.double(top), C.double(drawW), C.double(drawH)) == C.TRUE
+}
+
+func (h *DesktopHost) cachedSprite(name string) *C.GdkPixbuf {
+	h.spriteMu.Lock()
+	defer h.spriteMu.Unlock()
+	return h.spriteCache[name]
+}
+
+func (h *DesktopHost) prepareSpriteFrames() error {
+	sheetFrames := h.loadSpriteSheetFrames()
+	spriteCache := h.loadSpriteCache()
+
+	h.spriteMu.Lock()
+	oldSpriteCache := h.spriteCache
+	oldSheetFrames := h.sheetFrames
+	h.spriteCache = spriteCache
+	h.sheetFrames = sheetFrames
+	h.spriteMu.Unlock()
+
+	unrefSpriteCache(oldSpriteCache)
+	unrefSheetFrames(oldSheetFrames)
+	return nil
+}
+
+func (h *DesktopHost) loadSpriteSheetFrames() map[string][]*C.GdkPixbuf {
+	data, err := h.app.SpriteSheet()
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	pixbuf := C.gpet_load_pixbuf_bytes((*C.uchar)(unsafe.Pointer(&data[0])), C.gsize(len(data)))
+	if pixbuf == nil {
+		return nil
+	}
+	defer C.gpet_unref_pixbuf(pixbuf)
+
+	frames := make(map[string][]*C.GdkPixbuf)
+	for _, name := range spriteNames() {
+		row, ok := spriteSheetRow(name)
+		if !ok {
+			continue
+		}
+		rowFrames := spriteFrameCount(contracts.SpriteAction(name))
+		for frame := 0; frame < rowFrames; frame++ {
+			sub := C.gpet_pixbuf_sub_frame(
+				pixbuf,
+				C.int(frame*192),
+				C.int(row*208),
+				C.int(192),
+				C.int(208),
+			)
+			if sub != nil {
+				frames[name] = append(frames[name], sub)
+			}
+		}
+	}
+	if len(frames) == 0 {
+		return nil
+	}
+	return frames
+}
+
+func (h *DesktopHost) loadSpriteCache() map[string]*C.GdkPixbuf {
+	sprites := make(map[string]*C.GdkPixbuf)
+	for _, name := range spriteNames() {
+		path := h.app.SpritePath(name)
+		if path == "" {
+			continue
+		}
+		cPath := cString(path)
+		pixbuf := C.gpet_load_pixbuf(cPath)
+		freeCString(cPath)
+		if pixbuf != nil {
+			sprites[name] = pixbuf
+		}
+	}
+	if len(sprites) == 0 {
+		return nil
+	}
+	return sprites
+}
+
+func (h *DesktopHost) clearSpriteCache() {
+	h.spriteMu.Lock()
+	spriteCache := h.spriteCache
+	sheetFrames := h.sheetFrames
+	h.spriteCache = nil
+	h.sheetFrames = nil
+	h.spriteMu.Unlock()
+	unrefSpriteCache(spriteCache)
+	unrefSheetFrames(sheetFrames)
+}
+
+func unrefSpriteCache(cache map[string]*C.GdkPixbuf) {
+	for _, pixbuf := range cache {
+		C.gpet_unref_pixbuf(pixbuf)
+	}
+}
+
+func unrefSheetFrames(frames map[string][]*C.GdkPixbuf) {
+	for _, row := range frames {
+		for _, pixbuf := range row {
+			C.gpet_unref_pixbuf(pixbuf)
+		}
+	}
+}
+
+func spriteNames() []string {
+	return []string{
+		"idle",
+		"run_right",
+		"run_left",
+		"waving",
+		"jumping",
+		"failed",
+		"waiting",
+		"running",
+		"review",
+	}
+}
+
+func spriteFrameCount(name contracts.SpriteAction) int {
+	switch name {
+	case contracts.SpriteIdle:
+		return 6
+	case contracts.SpriteRunRight, contracts.SpriteRunLeft, contracts.SpriteFailed:
+		return 8
+	case contracts.SpriteWaving:
+		return 4
+	case contracts.SpriteJumping:
+		return 5
+	case contracts.SpriteWaiting, contracts.SpriteRunning, contracts.SpriteReview:
+		return 6
+	default:
+		return 1
+	}
+}
+
+func spriteFrameDuration(name contracts.SpriteAction) float64 {
+	return 1.0 / 5.0
+}
+
+func spriteSheetRow(name string) (int, bool) {
+	switch name {
+	case "idle":
+		return 0, true
+	case "run_right":
+		return 1, true
+	case "run_left":
+		return 2, true
+	case "waving":
+		return 3, true
+	case "jumping":
+		return 4, true
+	case "failed":
+		return 5, true
+	case "waiting":
+		return 6, true
+	case "running":
+		return 7, true
+	case "review":
+		return 8, true
+	default:
+		return 0, false
 	}
 }
 
@@ -684,6 +993,9 @@ func (h *DesktopHost) reloadPetPack() error {
 	summary, err := h.app.ReloadPetPack()
 	if err != nil {
 		return err
+	}
+	if err := h.prepareSpriteFrames(); err != nil {
+		log.Printf("sprite cache warning: %v", err)
 	}
 	h.applySettingsSummary(summary)
 	setLabelText(h.statusLabel, "宠物包已重新加载")
@@ -868,11 +1180,11 @@ func goBool(v C.gboolean) bool {
 
 func paletteForSnapshot(snapshot contracts.RuntimeSnapshot) [3][4]float64 {
 	switch snapshot.Sprite {
-	case "happy":
+	case contracts.SpriteJumping:
 		return [3][4]float64{{0.96, 0.79, 0.36, 1}, {0.91, 0.52, 0.31, 1}, {0.85, 0.35, 0.31, 1}}
-	case "working":
+	case contracts.SpriteRunning:
 		return [3][4]float64{{0.82, 0.70, 0.36, 1}, {0.66, 0.51, 0.32, 1}, {0.38, 0.41, 0.36, 1}}
-	case "error":
+	case contracts.SpriteFailed:
 		return [3][4]float64{{0.87, 0.40, 0.36, 1}, {0.74, 0.24, 0.20, 1}, {0.43, 0.20, 0.19, 1}}
 	default:
 		return [3][4]float64{{0.96, 0.74, 0.48, 1}, {0.95, 0.71, 0.45, 1}, {0.70, 0.38, 0.26, 1}}
@@ -881,9 +1193,9 @@ func paletteForSnapshot(snapshot contracts.RuntimeSnapshot) [3][4]float64 {
 
 func bubbleColorForSnapshot(snapshot contracts.RuntimeSnapshot) [4]float64 {
 	switch snapshot.State {
-	case contracts.RuntimeStateError:
+	case contracts.SpriteFailed:
 		return [4]float64{0.96, 0.91, 0.90, 0.95}
-	case contracts.RuntimeStateWorking:
+	case contracts.SpriteRunning:
 		return [4]float64{0.97, 0.95, 0.88, 0.95}
 	default:
 		return [4]float64{1, 1, 1, 0.92}
@@ -952,10 +1264,9 @@ func gpetDragBegin(gesture *C.GtkGestureDrag, startX, startY C.double, userData 
 //export gpetDragEnd
 func gpetDragEnd(gesture *C.GtkGestureDrag, offsetX, offsetY C.double, userData C.gpointer) {
 	_ = gesture
-	_ = offsetX
 	_ = offsetY
 	host := hostFromUserData(userData)
-	host.OnDragEnd()
+	host.OnDragEnd(float64(offsetX))
 }
 
 //export gpetHostShutdown

@@ -26,19 +26,25 @@ func TestInitialLoadingToIdle(t *testing.T) {
 	rt := New(WithClock(clock))
 
 	initial := rt.Snapshot()
-	if initial.State != contracts.RuntimeStateLoading {
-		t.Fatalf("initial state = %q, want loading", initial.State)
+	if initial.State != contracts.SpriteReview {
+		t.Fatalf("initial state = %q, want review", initial.State)
+	}
+	if initial.Sprite != "idle" {
+		t.Fatalf("initial sprite = %q, want idle", initial.Sprite)
 	}
 
 	snapshot := rt.Ready()
-	if snapshot.State != contracts.RuntimeStateIdle {
+	if snapshot.State != contracts.SpriteIdle {
 		t.Fatalf("ready state = %q, want idle", snapshot.State)
 	}
-	if snapshot.Emotion != contracts.EmotionNeutral {
-		t.Fatalf("ready emotion = %q, want neutral", snapshot.Emotion)
+	if snapshot.Emotion != contracts.SpriteIdle {
+		t.Fatalf("ready emotion = %q, want idle", snapshot.Emotion)
 	}
 	if snapshot.Task.Status != contracts.TaskStatusNone {
 		t.Fatalf("ready task = %q, want none", snapshot.Task.Status)
+	}
+	if snapshot.Sprite != "idle" {
+		t.Fatalf("ready sprite = %q, want idle", snapshot.Sprite)
 	}
 }
 
@@ -94,7 +100,7 @@ func TestSayExpiresToPreviousState(t *testing.T) {
 
 	err := rt.Enqueue(message("say", "req-1", ActionSay, map[string]any{
 		"text":       "hello",
-		"emotion":    "happy",
+		"emotion":    "jumping",
 		"durationMs": float64(1000),
 	}, clock.Now()))
 	if err != nil {
@@ -105,19 +111,22 @@ func TestSayExpiresToPreviousState(t *testing.T) {
 	}
 
 	speaking := rt.Snapshot()
-	if speaking.State != contracts.RuntimeStateSpeaking {
-		t.Fatalf("say state = %q, want speaking", speaking.State)
+	if speaking.State != contracts.SpriteWaving {
+		t.Fatalf("say state = %q, want waving", speaking.State)
+	}
+	if speaking.Sprite != "waving" {
+		t.Fatalf("say sprite = %q, want waving", speaking.Sprite)
 	}
 	if !speaking.Bubble.Visible || speaking.Bubble.Text != "hello" {
 		t.Fatalf("say bubble = %+v, want visible hello", speaking.Bubble)
 	}
-	if speaking.Emotion != contracts.EmotionHappy {
-		t.Fatalf("say emotion = %q, want happy", speaking.Emotion)
+	if speaking.Emotion != contracts.SpriteJumping {
+		t.Fatalf("say emotion = %q, want jumping", speaking.Emotion)
 	}
 
 	clock.Advance(time.Second)
 	expired := rt.Step()
-	if expired.State != contracts.RuntimeStateIdle {
+	if expired.State != contracts.SpriteIdle {
 		t.Fatalf("expired say state = %q, want idle", expired.State)
 	}
 	if expired.Bubble.Visible {
@@ -145,8 +154,11 @@ func TestTaskTransitions(t *testing.T) {
 		t.Fatalf("process start: %v", err)
 	}
 	started := rt.Snapshot()
-	if started.State != contracts.RuntimeStateWorking {
-		t.Fatalf("task start state = %q, want working", started.State)
+	if started.State != contracts.SpriteRunning {
+		t.Fatalf("task start state = %q, want running", started.State)
+	}
+	if started.Sprite != "running" {
+		t.Fatalf("task start sprite = %q, want running", started.Sprite)
 	}
 	if started.Task.Status != contracts.TaskStatusRunning || started.Task.Label != "Build" || started.Task.RequestID != "req-task" {
 		t.Fatalf("task start snapshot = %+v", started.Task)
@@ -156,8 +168,11 @@ func TestTaskTransitions(t *testing.T) {
 		t.Fatalf("process progress: %v", err)
 	}
 	progress := rt.Snapshot()
-	if progress.State != contracts.RuntimeStateWorking {
-		t.Fatalf("task progress state = %q, want working", progress.State)
+	if progress.State != contracts.SpriteRunning {
+		t.Fatalf("task progress state = %q, want running", progress.State)
+	}
+	if progress.Sprite != "running" {
+		t.Fatalf("task progress sprite = %q, want running", progress.Sprite)
 	}
 	if progress.Task.Label != "Test" || progress.Bubble.Text != "testing" {
 		t.Fatalf("task progress snapshot = task %+v bubble %+v", progress.Task, progress.Bubble)
@@ -167,8 +182,11 @@ func TestTaskTransitions(t *testing.T) {
 		t.Fatalf("process done: %v", err)
 	}
 	done := rt.Snapshot()
-	if done.State != contracts.RuntimeStateSpeaking || done.Emotion != contracts.EmotionHappy {
-		t.Fatalf("task done state/emotion = %q/%q, want speaking/happy", done.State, done.Emotion)
+	if done.State != contracts.SpriteWaving || done.Emotion != contracts.SpriteJumping {
+		t.Fatalf("task done state/emotion = %q/%q, want waving/jumping", done.State, done.Emotion)
+	}
+	if done.Sprite != "waving" {
+		t.Fatalf("task done sprite = %q, want waving", done.Sprite)
 	}
 	if done.Task.Status != contracts.TaskStatusDone {
 		t.Fatalf("task done status = %q, want done", done.Task.Status)
@@ -176,7 +194,7 @@ func TestTaskTransitions(t *testing.T) {
 
 	clock.Advance(4 * time.Second)
 	expired := rt.Step()
-	if expired.State != contracts.RuntimeStateIdle || expired.Task.Status != contracts.TaskStatusNone {
+	if expired.State != contracts.SpriteIdle || expired.Task.Status != contracts.TaskStatusNone {
 		t.Fatalf("task done expiry = state %q task %q, want idle/none", expired.State, expired.Task.Status)
 	}
 }
@@ -198,8 +216,11 @@ func TestTaskErrorExpiresToIdle(t *testing.T) {
 		t.Fatalf("process all: %v", err)
 	}
 	failed := rt.Snapshot()
-	if failed.State != contracts.RuntimeStateError || failed.Emotion != contracts.EmotionError {
-		t.Fatalf("task error state/emotion = %q/%q, want error/error", failed.State, failed.Emotion)
+	if failed.State != contracts.SpriteFailed || failed.Emotion != contracts.SpriteFailed {
+		t.Fatalf("task error state/emotion = %q/%q, want failed/failed", failed.State, failed.Emotion)
+	}
+	if failed.Sprite != "failed" {
+		t.Fatalf("task error sprite = %q, want failed", failed.Sprite)
 	}
 	if failed.Task.Status != contracts.TaskStatusError || failed.Bubble.Text != "failed" {
 		t.Fatalf("task error snapshot = task %+v bubble %+v", failed.Task, failed.Bubble)
@@ -207,12 +228,12 @@ func TestTaskErrorExpiresToIdle(t *testing.T) {
 
 	clock.Advance(4 * time.Second)
 	expired := rt.Step()
-	if expired.State != contracts.RuntimeStateIdle || expired.Task.Status != contracts.TaskStatusNone {
+	if expired.State != contracts.SpriteIdle || expired.Task.Status != contracts.TaskStatusNone {
 		t.Fatalf("task error expiry = state %q task %q, want idle/none", expired.State, expired.Task.Status)
 	}
 }
 
-func TestEmotionSetTemporaryOverride(t *testing.T) {
+func TestActionSetTemporaryOverride(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC)}
 	rt := New(WithClock(clock))
 	rt.Ready()
@@ -221,7 +242,7 @@ func TestEmotionSetTemporaryOverride(t *testing.T) {
 		t.Fatalf("enqueue start: %v", err)
 	}
 	if err := rt.Enqueue(message("emotion", "req-task", ActionEmotionSet, map[string]any{
-		"emotion":    "happy",
+		"emotion":    "jumping",
 		"durationMs": 1000,
 	}, clock.Now().Add(time.Millisecond))); err != nil {
 		t.Fatalf("enqueue emotion: %v", err)
@@ -231,24 +252,30 @@ func TestEmotionSetTemporaryOverride(t *testing.T) {
 	}
 
 	overridden := rt.Snapshot()
-	if overridden.State != contracts.RuntimeStateWorking || overridden.Task.Status != contracts.TaskStatusRunning {
+	if overridden.State != contracts.SpriteRunning || overridden.Task.Status != contracts.TaskStatusRunning {
 		t.Fatalf("emotion override changed task state: %+v", overridden)
 	}
-	if overridden.Emotion != contracts.EmotionHappy {
-		t.Fatalf("emotion override = %q, want happy", overridden.Emotion)
+	if overridden.Emotion != contracts.SpriteJumping {
+		t.Fatalf("emotion override = %q, want jumping", overridden.Emotion)
+	}
+	if overridden.Sprite != "jumping" {
+		t.Fatalf("emotion override sprite = %q, want jumping", overridden.Sprite)
 	}
 
 	clock.Advance(time.Second)
 	expired := rt.Step()
-	if expired.Emotion != contracts.EmotionWorking {
-		t.Fatalf("expired emotion = %q, want working", expired.Emotion)
+	if expired.Emotion != contracts.SpriteRunning {
+		t.Fatalf("expired emotion = %q, want running", expired.Emotion)
 	}
-	if expired.State != contracts.RuntimeStateWorking || expired.Task.Status != contracts.TaskStatusRunning {
+	if expired.State != contracts.SpriteRunning || expired.Task.Status != contracts.TaskStatusRunning {
 		t.Fatalf("expired override changed task state: %+v", expired)
+	}
+	if expired.Sprite != "running" {
+		t.Fatalf("expired override sprite = %q, want running", expired.Sprite)
 	}
 }
 
-func TestUIClickIdleVsWorking(t *testing.T) {
+func TestUIClickIdleVsRunning(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC)}
 	rt := New(WithClock(clock))
 	rt.Ready()
@@ -260,8 +287,11 @@ func TestUIClickIdleVsWorking(t *testing.T) {
 		t.Fatalf("process idle click: %v", err)
 	}
 	idleClick := rt.Snapshot()
-	if idleClick.State != contracts.RuntimeStateSpeaking || idleClick.Emotion != contracts.EmotionHappy || !idleClick.Bubble.Visible {
-		t.Fatalf("idle click snapshot = %+v, want speaking happy with bubble", idleClick)
+	if idleClick.State != contracts.SpriteWaving || idleClick.Emotion != contracts.SpriteJumping || !idleClick.Bubble.Visible {
+		t.Fatalf("idle click snapshot = %+v, want waving jumping with bubble", idleClick)
+	}
+	if idleClick.Sprite != "waving" {
+		t.Fatalf("idle click sprite = %q, want waving", idleClick.Sprite)
 	}
 
 	clock.Advance(2 * time.Second)
@@ -269,19 +299,99 @@ func TestUIClickIdleVsWorking(t *testing.T) {
 	if err := rt.Enqueue(message("start", "req-task", ActionTaskStart, map[string]any{"label": "Build"}, clock.Now())); err != nil {
 		t.Fatalf("enqueue start: %v", err)
 	}
-	if err := rt.Enqueue(message("working-click", "", ActionUIClick, nil, clock.Now().Add(time.Millisecond))); err != nil {
-		t.Fatalf("enqueue working click: %v", err)
+	if err := rt.Enqueue(message("running-click", "", ActionUIClick, nil, clock.Now().Add(time.Millisecond))); err != nil {
+		t.Fatalf("enqueue running click: %v", err)
 	}
 	if err := rt.ProcessAll(); err != nil {
-		t.Fatalf("process working click: %v", err)
+		t.Fatalf("process running click: %v", err)
 	}
 
-	workingClick := rt.Snapshot()
-	if workingClick.State != contracts.RuntimeStateWorking {
-		t.Fatalf("working click state = %q, want working", workingClick.State)
+	runningClick := rt.Snapshot()
+	if runningClick.State != contracts.SpriteRunning {
+		t.Fatalf("running click state = %q, want running", runningClick.State)
 	}
-	if workingClick.Task.Status != contracts.TaskStatusRunning || workingClick.Task.Label != "Build" {
-		t.Fatalf("working click task = %+v, want running Build", workingClick.Task)
+	if runningClick.Task.Status != contracts.TaskStatusRunning || runningClick.Task.Label != "Build" {
+		t.Fatalf("running click task = %+v, want running Build", runningClick.Task)
+	}
+	if runningClick.Sprite != "running" {
+		t.Fatalf("running click sprite = %q, want running", runningClick.Sprite)
+	}
+}
+
+func TestUIDragSetsDirectionalSprites(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC)}
+	rt := New(WithClock(clock))
+	rt.Ready()
+
+	if err := rt.Enqueue(message("drag-right", "", ActionUIDrag, map[string]any{"direction": "right"}, clock.Now())); err != nil {
+		t.Fatalf("enqueue drag-right: %v", err)
+	}
+	if err := rt.ProcessNext(); err != nil {
+		t.Fatalf("process drag-right: %v", err)
+	}
+	if got := rt.Snapshot().Sprite; got != "run_right" {
+		t.Fatalf("drag-right sprite = %q, want run_right", got)
+	}
+
+	if err := rt.Enqueue(message("drag-left", "", ActionUIDrag, map[string]any{"direction": "left"}, clock.Now().Add(time.Millisecond))); err != nil {
+		t.Fatalf("enqueue drag-left: %v", err)
+	}
+	if err := rt.ProcessNext(); err != nil {
+		t.Fatalf("process drag-left: %v", err)
+	}
+	if got := rt.Snapshot().Sprite; got != "run_left" {
+		t.Fatalf("drag-left sprite = %q, want run_left", got)
+	}
+	clock.Advance(defaultClickDuration)
+	if got := rt.Step().Sprite; got != "idle" {
+		t.Fatalf("expired drag sprite = %q, want idle", got)
+	}
+}
+
+func TestSpriteForCoversNineStateNames(t *testing.T) {
+	cases := []struct {
+		state   contracts.SpriteAction
+		emotion contracts.SpriteAction
+		want    contracts.SpriteAction
+	}{
+		{state: contracts.SpriteReview, emotion: contracts.SpriteIdle, want: contracts.SpriteReview},
+		{state: contracts.SpriteIdle, emotion: contracts.SpriteIdle, want: contracts.SpriteIdle},
+		{state: contracts.SpriteWaving, emotion: contracts.SpriteIdle, want: contracts.SpriteWaving},
+		{state: contracts.SpriteWaving, emotion: contracts.SpriteJumping, want: contracts.SpriteWaving},
+		{state: contracts.SpriteIdle, emotion: contracts.SpriteJumping, want: contracts.SpriteJumping},
+		{state: contracts.SpriteRunning, emotion: contracts.SpriteRunning, want: contracts.SpriteRunning},
+		{state: contracts.SpriteWaiting, emotion: contracts.SpriteWaiting, want: contracts.SpriteWaiting},
+		{state: contracts.SpriteFailed, emotion: contracts.SpriteFailed, want: contracts.SpriteFailed},
+	}
+	for _, tc := range cases {
+		if got := spriteFor(tc.state, tc.emotion); got != tc.want {
+			t.Fatalf("spriteFor(%q,%q) = %q, want %q", tc.state, tc.emotion, got, tc.want)
+		}
+	}
+}
+
+func TestStatePreviewCoversNineStateNamesAndExpires(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC)}
+	rt := New(WithClock(clock))
+	rt.Ready()
+
+	for _, sprite := range contracts.SpriteActions {
+		if err := rt.Enqueue(message("preview-"+string(sprite), "", ActionStatePreview, map[string]any{
+			"sprite":     string(sprite),
+			"durationMs": 1000,
+		}, clock.Now())); err != nil {
+			t.Fatalf("enqueue preview %s: %v", sprite, err)
+		}
+		if err := rt.ProcessNext(); err != nil {
+			t.Fatalf("process preview %s: %v", sprite, err)
+		}
+		if got := rt.Snapshot().Sprite; got != sprite {
+			t.Fatalf("preview sprite = %q, want %q", got, sprite)
+		}
+		clock.Advance(time.Second)
+		if got := rt.Step().Sprite; got != "idle" {
+			t.Fatalf("expired preview sprite = %q, want idle", got)
+		}
 	}
 }
 

@@ -1,8 +1,6 @@
 package gtk4app
 
 import (
-	"errors"
-	"fmt"
 	"log"
 	"strings"
 
@@ -20,6 +18,9 @@ func loadRuntimeApp() (*RuntimeApp, error) {
 	appSettings, err := settings.Load(settingsPath)
 	if err != nil {
 		log.Printf("settings load warning: %v", err)
+	}
+	if strings.TrimSpace(appSettings.PetPackPath) == "" {
+		appSettings.PetPackPath = settings.DefaultPetPackPath
 	}
 	if settingsPath != "" {
 		if saveErr := settings.Save(settingsPath, appSettings); saveErr != nil {
@@ -39,16 +40,11 @@ func loadRuntimeApp() (*RuntimeApp, error) {
 func loadConfiguredPetPack(path string) (*petpack.Pack, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return petpack.LoadDefault()
+		path = settings.DefaultPetPackPath
 	}
 	pack, err := petpack.Load(path)
 	if err == nil {
 		return pack, nil
 	}
-
-	defaultPack, defaultErr := petpack.LoadDefault()
-	if defaultErr != nil {
-		return nil, errors.Join(err, defaultErr)
-	}
-	return defaultPack, fmt.Errorf("load selected pet pack: %w", err)
+	return nil, err
 }

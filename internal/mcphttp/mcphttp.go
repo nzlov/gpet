@@ -36,6 +36,7 @@ const (
 	actionTaskDone     = "task.done"
 	actionTaskError    = "task.error"
 	actionEmotionSet   = "emotion.set"
+	actionStatePreview = "state.preview"
 	toolStateGet       = "state.get"
 
 	defaultSayDuration     = 4000
@@ -43,6 +44,14 @@ const (
 	minDuration            = 1000
 	maxDuration            = 30000
 )
+
+func spriteActionNames() []string {
+	names := make([]string, 0, len(contracts.SpriteActions))
+	for _, action := range contracts.SpriteActions {
+		names = append(names, string(action))
+	}
+	return names
+}
 
 type Runtime interface {
 	Enqueue(contracts.QueueMessage) error
@@ -106,13 +115,7 @@ func (s *Server) installTools(srv *mcpserver.MCPServer) {
 		mcp.WithString("text", mcp.Required(), mcp.Description("Speech bubble text.")),
 		mcp.WithString("emotion",
 			mcp.Description("Optional emotion to apply while the bubble is visible."),
-			mcp.Enum(
-				string(contracts.EmotionNeutral),
-				string(contracts.EmotionHappy),
-				string(contracts.EmotionWorking),
-				string(contracts.EmotionError),
-				string(contracts.EmotionSleeping),
-			),
+			mcp.Enum(spriteActionNames()...),
 		),
 		mcp.WithNumber("durationMs", mcp.Description("Optional bubble duration in milliseconds.")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -159,17 +162,24 @@ func (s *Server) installTools(srv *mcpserver.MCPServer) {
 		mcp.WithString("emotion",
 			mcp.Required(),
 			mcp.Description("Emotion to apply temporarily."),
-			mcp.Enum(
-				string(contracts.EmotionNeutral),
-				string(contracts.EmotionHappy),
-				string(contracts.EmotionWorking),
-				string(contracts.EmotionError),
-				string(contracts.EmotionSleeping),
-			),
+			mcp.Enum(spriteActionNames()...),
 		),
 		mcp.WithNumber("durationMs", mcp.Description("Optional emotion duration in milliseconds.")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return s.handleQueueTool(req, actionEmotionSet, req.GetArguments()), nil
+	})
+
+	srv.AddTool(mcp.NewTool(
+		actionStatePreview,
+		mcp.WithDescription("Temporarily preview one of the 9 pet sprite actions."),
+		mcp.WithString("sprite",
+			mcp.Required(),
+			mcp.Description("Sprite action to preview."),
+			mcp.Enum(spriteActionNames()...),
+		),
+		mcp.WithNumber("durationMs", mcp.Description("Optional preview duration in milliseconds.")),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return s.handleQueueTool(req, actionStatePreview, req.GetArguments()), nil
 	})
 
 	srv.AddTool(mcp.NewTool(
@@ -288,6 +298,8 @@ func validateAction(action string, payload map[string]any) (map[string]any, erro
 		return validateTaskError(payload)
 	case actionEmotionSet:
 		return validateEmotionSet(payload)
+	case actionStatePreview:
+		return validateStatePreview(payload)
 	default:
 		return nil, fmt.Errorf("unsupported action")
 	}
@@ -382,6 +394,25 @@ func validateEmotionSet(payload map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
+func validateStatePreview(payload map[string]any) (map[string]any, error) {
+	sprite, err := requiredString(payload, "sprite", 32)
+	if err != nil {
+		return nil, err
+	}
+	if !contracts.IsSpriteAction(sprite) {
+		return nil, fmt.Errorf("sprite must be one of idle, run_right, run_left, waving, jumping, failed, waiting, running, review")
+	}
+	out := map[string]any{"sprite": sprite}
+	if duration, ok, err := optionalDuration(payload, "durationMs"); err != nil {
+		return nil, err
+	} else if ok {
+		out["durationMs"] = duration
+	} else {
+		out["durationMs"] = defaultSayDuration
+	}
+	return out, nil
+}
+
 func requiredString(payload map[string]any, key string, maxLen int) (string, error) {
 	value, ok, err := optionalString(payload, key, maxLen)
 	if err != nil {
@@ -428,16 +459,10 @@ func optionalEmotion(payload map[string]any, key string) (string, bool, error) {
 	if err != nil || !ok {
 		return "", ok, err
 	}
-	switch contracts.Emotion(value) {
-	case contracts.EmotionNeutral,
-		contracts.EmotionHappy,
-		contracts.EmotionWorking,
-		contracts.EmotionError,
-		contracts.EmotionSleeping:
-		return value, true, nil
-	default:
+	if !contracts.IsSpriteAction(value) {
 		return "", false, fmt.Errorf("unsupported emotion")
 	}
+	return value, true, nil
 }
 
 func optionalDuration(payload map[string]any, key string) (int, bool, error) {

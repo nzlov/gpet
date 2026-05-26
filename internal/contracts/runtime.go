@@ -7,26 +7,40 @@ const (
 	QueueCapacity        = 128
 )
 
-type RuntimeState string
+type SpriteAction string
 
 const (
-	RuntimeStateLoading  RuntimeState = "loading"
-	RuntimeStateIdle     RuntimeState = "idle"
-	RuntimeStateSpeaking RuntimeState = "speaking"
-	RuntimeStateWorking  RuntimeState = "working"
-	RuntimeStateError    RuntimeState = "error"
-	RuntimeStateSleeping RuntimeState = "sleeping"
+	SpriteIdle     SpriteAction = "idle"
+	SpriteRunRight SpriteAction = "run_right"
+	SpriteRunLeft  SpriteAction = "run_left"
+	SpriteWaving   SpriteAction = "waving"
+	SpriteJumping  SpriteAction = "jumping"
+	SpriteFailed   SpriteAction = "failed"
+	SpriteWaiting  SpriteAction = "waiting"
+	SpriteRunning  SpriteAction = "running"
+	SpriteReview   SpriteAction = "review"
 )
 
-type Emotion string
+var SpriteActions = []SpriteAction{
+	SpriteIdle,
+	SpriteRunRight,
+	SpriteRunLeft,
+	SpriteWaving,
+	SpriteJumping,
+	SpriteFailed,
+	SpriteWaiting,
+	SpriteRunning,
+	SpriteReview,
+}
 
-const (
-	EmotionNeutral  Emotion = "neutral"
-	EmotionHappy    Emotion = "happy"
-	EmotionWorking  Emotion = "working"
-	EmotionError    Emotion = "error"
-	EmotionSleeping Emotion = "sleeping"
-)
+func IsSpriteAction(value string) bool {
+	for _, action := range SpriteActions {
+		if string(action) == value {
+			return true
+		}
+	}
+	return false
+}
 
 type TaskStatus string
 
@@ -50,9 +64,9 @@ type QueueMessage struct {
 type RuntimeSnapshot struct {
 	Type       string         `json:"type"`
 	Sequence   uint64         `json:"sequence"`
-	State      RuntimeState   `json:"state"`
-	Emotion    Emotion        `json:"emotion"`
-	Sprite     string         `json:"sprite"`
+	State      SpriteAction   `json:"state"`
+	Emotion    SpriteAction   `json:"emotion"`
+	Sprite     SpriteAction   `json:"sprite"`
 	Task       TaskSnapshot   `json:"task"`
 	Bubble     BubbleSnapshot `json:"bubble"`
 	QueueDepth int            `json:"queueDepth"`
