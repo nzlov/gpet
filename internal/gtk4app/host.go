@@ -1,8 +1,9 @@
 package gtk4app
 
 /*
-#cgo pkg-config: gtk4 x11
+#cgo pkg-config: gtk4 x11 gtk4-layer-shell-0
 #include <gtk/gtk.h>
+#include <gtk4-layer-shell.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gdk/x11/gdkx.h>
 #include <X11/Xlib.h>
@@ -10,9 +11,11 @@ package gtk4app
 
 extern void gpetDraw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data);
 extern gboolean gpetTick(gpointer user_data);
+extern void gpetPrimaryPressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
 extern void gpetPrimaryReleased(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
 extern void gpetSecondaryPressed(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data);
 extern void gpetDragBegin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data);
+extern void gpetDragUpdate(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
 extern void gpetDragEnd(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data);
 extern gboolean gpetHostShutdown(GtkWindow *window, gpointer user_data);
 extern gboolean gpetSettingsClose(GtkWindow *window, gpointer user_data);
@@ -76,6 +79,47 @@ static GtkWidget* gpet_window_new(GtkApplication *app, const char *title, int wi
 	return window;
 }
 
+static gboolean gpet_layer_init_overlay(GtkWidget *window) {
+	if (!gtk_layer_is_supported()) {
+		return FALSE;
+	}
+	gtk_layer_init_for_window(GTK_WINDOW(window));
+	gtk_layer_set_namespace(GTK_WINDOW(window), "gpet");
+	gtk_layer_set_layer(GTK_WINDOW(window), GTK_LAYER_SHELL_LAYER_OVERLAY);
+	gtk_layer_set_keyboard_mode(GTK_WINDOW(window), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+	gtk_layer_set_exclusive_zone(GTK_WINDOW(window), -1);
+	gtk_layer_set_anchor(GTK_WINDOW(window), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+	gtk_layer_set_anchor(GTK_WINDOW(window), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+	gtk_layer_set_anchor(GTK_WINDOW(window), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+	gtk_layer_set_anchor(GTK_WINDOW(window), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
+	gtk_window_set_default_size(GTK_WINDOW(window), 0, 0);
+	return TRUE;
+}
+
+static gboolean gpet_default_monitor_geometry(int *width, int *height) {
+	GdkDisplay *display = gdk_display_get_default();
+	if (display == NULL) {
+		return FALSE;
+	}
+	GListModel *monitors = gdk_display_get_monitors(display);
+	if (monitors == NULL || g_list_model_get_n_items(monitors) == 0) {
+		return FALSE;
+	}
+	GdkMonitor *monitor = g_list_model_get_item(monitors, 0);
+	if (monitor == NULL) {
+		return FALSE;
+	}
+	GdkRectangle geometry;
+	gdk_monitor_get_geometry(monitor, &geometry);
+	g_object_unref(monitor);
+	if (geometry.width <= 0 || geometry.height <= 0) {
+		return FALSE;
+	}
+	*width = geometry.width;
+	*height = geometry.height;
+	return TRUE;
+}
+
 static GtkWidget* gpet_settings_window_new(GtkApplication *app) {
 	GtkWidget *window = gtk_application_window_new(app);
 	gtk_window_set_title(GTK_WINDOW(window), "gpet 设置");
@@ -87,7 +131,11 @@ static GtkWidget* gpet_settings_window_new(GtkApplication *app) {
 
 static GtkWidget* gpet_drawing_area_new(int width, int height) {
 	GtkWidget *area = gtk_drawing_area_new();
-	gtk_widget_set_size_request(area, width, height);
+	if (width > 0 && height > 0) {
+		gtk_widget_set_size_request(area, width, height);
+	}
+	gtk_widget_set_hexpand(area, TRUE);
+	gtk_widget_set_vexpand(area, TRUE);
 	gtk_widget_add_css_class(area, "gpet-transparent");
 	return area;
 }
@@ -287,6 +335,22 @@ static gboolean gpet_window_restore_x11_position(GtkWidget *window, int x, int y
 	return TRUE;
 }
 
+static void gpet_window_set_input_rect(GtkWidget *window, int x, int y, int width, int height) {
+	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+	if (surface == NULL) {
+		return;
+	}
+	cairo_rectangle_int_t rect = {
+		.x = x,
+		.y = y,
+		.width = width,
+		.height = height
+	};
+	cairo_region_t *region = cairo_region_create_rectangle(&rect);
+	gdk_surface_set_input_region(surface, region);
+	cairo_region_destroy(region);
+}
+
 */
 import "C"
 
@@ -304,6 +368,9 @@ import (
 
 	"gpet/internal/contracts"
 )
+
+const dragSpriteMinDX = 8
+const maxPetDrawSize = 208
 
 type HostConfig struct {
 	Title         string
@@ -342,24 +409,43 @@ type DesktopHost struct {
 	stateLabel   *C.GtkWidget
 	alwaysOnTop  *C.GtkWidget
 
-	snapshot         contracts.RuntimeSnapshot
-	lastTick         time.Time
-	phase            float64
-	animationElapsed float64
-	animationFrame   int
-	currentSprite    contracts.SpriteAction
-	press            float64
-	pressX           float64
-	pressY           float64
-	dragged          bool
-	menuX            float64
-	menuY            float64
-	tickSource       C.guint
-	closed           bool
-	mainThread       chan func()
-	spriteMu         sync.Mutex
-	spriteCache      map[string]*C.GdkPixbuf
-	sheetFrames      map[string][]*C.GdkPixbuf
+	snapshot          contracts.RuntimeSnapshot
+	lastTick          time.Time
+	phase             float64
+	animationElapsed  float64
+	animationFrame    int
+	currentSprite     contracts.SpriteAction
+	press             float64
+	pressX            float64
+	pressY            float64
+	dragged           bool
+	dragActionSent    bool
+	clickHandled      bool
+	skipNextClick     bool
+	lastDragDirection string
+	dragStartWindowX  int
+	dragStartWindowY  int
+	dragStartKnown    bool
+	dragMoveStarted   bool
+	dragGesture       *C.GtkGestureDrag
+	dragStartX        float64
+	dragStartY        float64
+	lastDragOffsetX   float64
+	lastDragOffsetY   float64
+	layerOverlay      bool
+	petX              float64
+	petY              float64
+	petSize           float64
+	dragStartPetX     float64
+	dragStartPetY     float64
+	menuX             float64
+	menuY             float64
+	tickSource        C.guint
+	closed            bool
+	mainThread        chan func()
+	spriteMu          sync.Mutex
+	spriteCache       map[string]*C.GdkPixbuf
+	sheetFrames       map[string][]*C.GdkPixbuf
 }
 
 func hostFromUserData(userData C.gpointer) *DesktopHost {
@@ -387,7 +473,21 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	defer C.free(unsafe.Pointer(title))
 
 	h.window = C.gpet_window_new(app, title, C.int(h.config.Width), C.int(h.config.Height))
-	h.area = C.gpet_drawing_area_new(C.int(h.config.Width), C.int(h.config.Height))
+	h.layerOverlay = C.gpet_layer_init_overlay(h.window) == C.TRUE
+	log.Printf("gpet layer-shell overlay enabled=%t", h.layerOverlay)
+	areaWidth := h.config.Width
+	areaHeight := h.config.Height
+	if h.layerOverlay {
+		var monitorWidth C.int
+		var monitorHeight C.int
+		if C.gpet_default_monitor_geometry(&monitorWidth, &monitorHeight) == C.TRUE {
+			areaWidth = int(monitorWidth)
+			areaHeight = int(monitorHeight)
+			C.gtk_window_set_default_size((*C.GtkWindow)(unsafe.Pointer(h.window)), monitorWidth, monitorHeight)
+		}
+		log.Printf("gpet layer-shell overlay size=%dx%d", areaWidth, areaHeight)
+	}
+	h.area = C.gpet_drawing_area_new(C.int(areaWidth), C.int(areaHeight))
 	h.menuPopover = h.buildMenuPopover()
 	h.bubblePopover = h.buildBubblePopover()
 	h.settingsWindow = h.buildSettingsWindow()
@@ -402,6 +502,9 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 
 	click := C.gtk_gesture_click_new()
 	C.gtk_gesture_single_set_button((*C.GtkGestureSingle)(unsafe.Pointer(click)), C.guint(1))
+	signalPrimaryPressed := cString("pressed")
+	defer freeCString(signalPrimaryPressed)
+	C.gpet_connect_signal(C.gpointer(click), signalPrimaryPressed, C.GCallback(C.gpetPrimaryPressed), C.uintptr_t(cgo.NewHandle(h)))
 	signalReleased := cString("released")
 	defer freeCString(signalReleased)
 	C.gpet_connect_signal(C.gpointer(click), signalReleased, C.GCallback(C.gpetPrimaryReleased), C.uintptr_t(cgo.NewHandle(h)))
@@ -418,6 +521,9 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	signalDragBegin := cString("drag-begin")
 	defer freeCString(signalDragBegin)
 	C.gpet_connect_signal(C.gpointer(drag), signalDragBegin, C.GCallback(C.gpetDragBegin), C.uintptr_t(cgo.NewHandle(h)))
+	signalDragUpdate := cString("drag-update")
+	defer freeCString(signalDragUpdate)
+	C.gpet_connect_signal(C.gpointer(drag), signalDragUpdate, C.GCallback(C.gpetDragUpdate), C.uintptr_t(cgo.NewHandle(h)))
 	signalDragEnd := cString("drag-end")
 	defer freeCString(signalDragEnd)
 	C.gpet_connect_signal(C.gpointer(drag), signalDragEnd, C.GCallback(C.gpetDragEnd), C.uintptr_t(cgo.NewHandle(h)))
@@ -432,7 +538,9 @@ func (h *DesktopHost) Activate(app *C.GtkApplication) {
 	C.gtk_widget_set_parent(h.bubblePopover, h.area)
 	C.gtk_window_set_child((*C.GtkWindow)(unsafe.Pointer(h.window)), h.area)
 	C.gtk_window_present((*C.GtkWindow)(unsafe.Pointer(h.window)))
-	C.gpet_window_restore_x11_position(h.window, C.int(h.app.settings.Window.X), C.int(h.app.settings.Window.Y))
+	if !h.layerOverlay {
+		C.gpet_window_restore_x11_position(h.window, C.int(h.app.settings.Window.X), C.int(h.app.settings.Window.Y))
+	}
 	h.tickSource = C.gpet_timeout_add_ms(C.guint(h.config.FrameInterval), (C.GSourceFunc)(C.gpetTick), C.uintptr_t(cgo.NewHandle(h)))
 	if os.Getenv("GPET_DIAG") == "1" {
 		log.Printf("gpet diag: window presented tray=%t session=%q wayland=%q",
@@ -471,44 +579,241 @@ func (h *DesktopHost) Tick() bool {
 	return true
 }
 
+func traceInput(format string, args ...any) {
+	if os.Getenv("GPET_TRACE_INPUT") == "1" {
+		log.Printf("input: "+format, args...)
+	}
+}
+
+func (h *DesktopHost) OnPrimaryPress(x, y float64) {
+	traceInput("primary-press x=%.1f y=%.1f skip=%t dragged=%t action=%t", x, y, h.skipNextClick, h.dragged, h.dragActionSent)
+	wasDragged := h.dragged
+	h.previewClick(x, y)
+	h.dragged = wasDragged
+}
+
 func (h *DesktopHost) OnPrimaryRelease(x, y float64) {
-	if h.dragged {
+	traceInput("primary-release x=%.1f y=%.1f skip=%t dragged=%t action=%t handled=%t", x, y, h.skipNextClick, h.dragged, h.dragActionSent, h.clickHandled)
+	if h.skipNextClick {
+		h.skipNextClick = false
+		h.clickHandled = false
+		return
+	}
+	if h.clickHandled {
+		h.clickHandled = false
 		h.dragged = false
 		return
 	}
+	h.previewClick(x, y)
+}
+
+func (h *DesktopHost) previewClick(x, y float64) {
+	h.clickHandled = true
+	h.dragged = false
 	h.pressX = x
 	h.pressY = y
 	h.press = 1
-	if _, err := h.app.Click(); err != nil {
+	if _, err := h.app.PreviewSprite(contracts.SpriteWaving, 2*time.Second); err != nil {
 		log.Printf("ui click failed: %v", err)
 	}
 }
 
 func (h *DesktopHost) OnDragBegin(startX, startY float64, gesture *C.GtkGestureDrag) {
+	traceInput("drag-begin x=%.1f y=%.1f", startX, startY)
 	h.dragged = true
-	C.gpet_window_begin_move(h.window, gesture, C.double(startX), C.double(startY))
-}
-
-func (h *DesktopHost) OnDragEnd(offsetX float64) {
-	direction := "right"
-	if offsetX < 0 {
-		direction = "left"
-	}
-	if _, err := h.app.Drag(direction); err != nil {
-		log.Printf("ui drag failed: %v", err)
+	h.dragActionSent = false
+	h.lastDragDirection = ""
+	h.dragStartKnown = false
+	h.dragMoveStarted = false
+	h.dragGesture = gesture
+	h.dragStartX = startX
+	h.dragStartY = startY
+	h.lastDragOffsetX = 0
+	h.lastDragOffsetY = 0
+	h.dragStartPetX = h.petX
+	h.dragStartPetY = h.petY
+	if !h.clickHandled {
+		h.previewClick(startX, startY)
+		h.dragged = true
 	}
 	var x C.int
 	var y C.int
 	if C.gpet_window_get_x11_position(h.window, &x, &y) == C.TRUE {
-		if err := h.app.SaveWindowPosition(int(x), int(y)); err != nil {
-			log.Printf("save window position failed: %v", err)
-			setLabelText(h.statusLabel, "窗口位置保存失败")
-			return
-		}
-		setLabelText(h.statusLabel, "窗口位置已保存")
+		h.dragStartWindowX = int(x)
+		h.dragStartWindowY = int(y)
+		h.dragStartKnown = true
+	}
+}
+
+func (h *DesktopHost) OnDragUpdate(offsetX, offsetY float64) {
+	traceInput("drag-update dx=%.1f dy=%.1f dragged=%t startKnown=%t", offsetX, offsetY, h.dragged, h.dragStartKnown)
+	if !h.dragged {
 		return
 	}
-	setLabelText(h.statusLabel, "当前后端不支持读取绝对窗口坐标，位置未持久化")
+	if h.layerOverlay {
+		h.movePetByDragOffset(offsetX, offsetY)
+	}
+	h.applyDragOffset(offsetX, offsetY)
+	if !h.layerOverlay {
+		h.moveWindowByDragOffset(offsetX, offsetY)
+	}
+}
+
+func (h *DesktopHost) applyDragOffset(offsetX, offsetY float64) {
+	deltaX := offsetX - h.lastDragOffsetX
+	deltaY := offsetY - h.lastDragOffsetY
+	absX := math.Abs(deltaX)
+	absY := math.Abs(deltaY)
+	if absY >= dragSpriteMinDX && absY > absX {
+		h.lastDragOffsetX = offsetX
+		h.lastDragOffsetY = offsetY
+		if h.lastDragDirection == "vertical" {
+			return
+		}
+		h.lastDragDirection = "vertical"
+		h.dragActionSent = true
+		traceInput("drag-action direction=vertical dx=%.1f dy=%.1f step_dx=%.1f step_dy=%.1f", offsetX, offsetY, deltaX, deltaY)
+		if _, err := h.app.PreviewSprite(contracts.SpriteJumping, 2*time.Second); err != nil {
+			log.Printf("ui vertical drag failed: %v", err)
+		}
+		return
+	}
+	if absX < dragSpriteMinDX || absX < absY {
+		return
+	}
+	direction := "right"
+	if deltaX < 0 {
+		direction = "left"
+	}
+	h.lastDragOffsetX = offsetX
+	h.lastDragOffsetY = offsetY
+	sameDirection := direction == h.lastDragDirection
+	h.lastDragDirection = direction
+	h.dragActionSent = true
+	traceInput("drag-action direction=%s dx=%.1f dy=%.1f step_dx=%.1f step_dy=%.1f", direction, offsetX, offsetY, deltaX, deltaY)
+	if _, err := h.app.Drag(direction); err != nil {
+		log.Printf("ui drag failed: %v", err)
+	}
+	if sameDirection {
+		return
+	}
+	if !h.layerOverlay && !h.dragStartKnown {
+		h.beginNativeDragMove()
+	}
+}
+
+func (h *DesktopHost) movePetByDragOffset(offsetX, offsetY float64) {
+	if h.area == nil {
+		return
+	}
+	width := float64(C.gtk_widget_get_width(h.area))
+	height := float64(C.gtk_widget_get_height(h.area))
+	if width <= 0 || height <= 0 {
+		return
+	}
+	size := h.petSize
+	if size <= 0 {
+		size = math.Min(math.Min(width, height), maxPetDrawSize)
+	}
+	h.petX = clampFloat(h.dragStartPetX+offsetX, petInputWidth(size)*0.5, width-petInputWidth(size)*0.5)
+	h.petY = clampFloat(h.dragStartPetY+offsetY, size*0.5, height-size*0.5)
+	h.updateInputRegion()
+	C.gtk_widget_queue_draw(h.area)
+}
+
+func (h *DesktopHost) updateInputRegion() {
+	if !h.layerOverlay || h.window == nil || h.petSize <= 0 {
+		return
+	}
+	size := h.petSize
+	width := petInputWidth(size)
+	height := size * 0.78
+	x := int(math.Round(h.petX - width*0.5))
+	y := int(math.Round(h.petY - height*0.46))
+	traceInput("input-region x=%d y=%d w=%d h=%d", x, y, int(math.Ceil(width)), int(math.Ceil(height)))
+	C.gpet_window_set_input_rect(h.window, C.int(x), C.int(y), C.int(math.Ceil(width)), C.int(math.Ceil(height)))
+}
+
+func petInputWidth(size float64) float64 {
+	return size * 0.62
+}
+
+func clampFloat(v, min, max float64) float64 {
+	if max < min {
+		return min
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+func (h *DesktopHost) moveWindowByDragOffset(offsetX, offsetY float64) {
+	if !h.dragStartKnown {
+		return
+	}
+	nextX := h.dragStartWindowX + int(math.Round(offsetX))
+	nextY := h.dragStartWindowY + int(math.Round(offsetY))
+	C.gpet_window_restore_x11_position(h.window, C.int(nextX), C.int(nextY))
+}
+
+func (h *DesktopHost) beginNativeDragMove() {
+	if h.dragMoveStarted || h.dragGesture == nil {
+		return
+	}
+	h.dragMoveStarted = true
+	traceInput("native-drag-move start x=%.1f y=%.1f", h.dragStartX, h.dragStartY)
+	C.gpet_window_begin_move(h.window, h.dragGesture, C.double(h.dragStartX), C.double(h.dragStartY))
+}
+
+func (h *DesktopHost) OnDragEnd(offsetX, offsetY float64) {
+	traceInput("drag-end dx=%.1f dy=%.1f action=%t clickHandled=%t", offsetX, offsetY, h.dragActionSent, h.clickHandled)
+	if h.layerOverlay {
+		if err := h.app.SaveWindowPosition(int(math.Round(h.petX-h.petSize*0.5)), int(math.Round(h.petY-h.petSize*0.5))); err != nil {
+			log.Printf("save pet position failed: %v", err)
+			setLabelText(h.statusLabel, "精灵位置保存失败")
+		}
+	} else {
+		var x C.int
+		var y C.int
+		if C.gpet_window_get_x11_position(h.window, &x, &y) == C.TRUE {
+			if err := h.app.SaveWindowPosition(int(x), int(y)); err != nil {
+				log.Printf("save window position failed: %v", err)
+				setLabelText(h.statusLabel, "窗口位置保存失败")
+			} else {
+				setLabelText(h.statusLabel, "窗口位置已保存")
+			}
+		} else {
+			setLabelText(h.statusLabel, "当前后端不支持读取绝对窗口坐标，位置未持久化")
+		}
+	}
+	h.dragged = false
+	h.dragStartKnown = false
+	h.lastDragDirection = ""
+	h.dragMoveStarted = false
+	h.dragGesture = nil
+	if h.dragActionSent {
+		h.skipNextClick = true
+		h.stopDragPreview()
+	}
+	wasDragAction := h.dragActionSent
+	h.dragActionSent = false
+	if !wasDragAction && !h.clickHandled && math.Abs(offsetX) < dragSpriteMinDX && math.Abs(offsetY) < dragSpriteMinDX {
+		h.previewClick(0, 0)
+	}
+}
+
+func (h *DesktopHost) stopDragPreview() {
+	sprite := h.snapshot.State
+	if sprite == "" {
+		sprite = contracts.SpriteIdle
+	}
+	if _, err := h.app.PreviewSprite(sprite, time.Millisecond); err != nil {
+		log.Printf("ui drag stop preview failed: %v", err)
+	}
 }
 
 func (h *DesktopHost) OnSecondaryPress(x, y float64) {
@@ -564,6 +869,9 @@ func (h *DesktopHost) Shutdown() bool {
 
 func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
 	h.enqueueMainThread(func() {
+		if snapshot.Sprite != h.snapshot.Sprite {
+			traceInput("snapshot sprite=%s state=%s emotion=%s", snapshot.Sprite, snapshot.State, snapshot.Emotion)
+		}
 		h.snapshot = snapshot
 		if !h.closed && h.area != nil {
 			C.gtk_widget_queue_draw(h.area)
@@ -574,10 +882,25 @@ func (h *DesktopHost) onSnapshot(snapshot contracts.RuntimeSnapshot) {
 func (h *DesktopHost) Draw(cr *C.cairo_t, width, height int) {
 	w := float64(width)
 	ht := float64(height)
-	size := math.Min(math.Min(w, ht), 260)
+	size := math.Min(math.Min(w, ht), maxPetDrawSize)
 	cx := w * 0.5
 	topPadding := math.Max(8, (ht-size)*0.5)
-	cy := topPadding + size*0.54 + math.Sin(h.phase)*5
+	cy := topPadding + size*0.54
+	if h.layerOverlay {
+		if h.petSize == 0 {
+			h.petSize = size
+		}
+		if h.petX == 0 && h.petY == 0 {
+			h.petX = float64(h.app.settings.Window.X) + size*0.5
+			h.petY = float64(h.app.settings.Window.Y) + size*0.5
+		}
+		h.petSize = size
+		h.petX = clampFloat(h.petX, petInputWidth(size)*0.5, w-petInputWidth(size)*0.5)
+		h.petY = clampFloat(h.petY, size*0.5, ht-size*0.5)
+		h.updateInputRegion()
+		cx = h.petX
+		cy = h.petY
+	}
 	bodyRadius := size * 0.35
 
 	C.cairo_set_operator(cr, C.CAIRO_OPERATOR_CLEAR)
@@ -625,7 +948,7 @@ func (h *DesktopHost) advanceAnimation(elapsed float64) {
 }
 
 func (h *DesktopHost) drawSprite(cr *C.cairo_t, cx, cy, width, height, bodyRadius, size float64) bool {
-	if h.drawSpriteSheet(cr, width, height) {
+	if h.drawSpriteSheet(cr, cx, cy, size) {
 		return true
 	}
 	pixbuf := h.cachedSprite(string(h.snapshot.Sprite))
@@ -638,7 +961,7 @@ func (h *DesktopHost) drawSprite(cr *C.cairo_t, cx, cy, width, height, bodyRadiu
 	return C.gpet_draw_cached_pixbuf(cr, pixbuf, C.double(left), C.double(top), C.double(spriteSize), C.double(spriteSize)) == C.TRUE
 }
 
-func (h *DesktopHost) drawSpriteSheet(cr *C.cairo_t, width, height float64) bool {
+func (h *DesktopHost) drawSpriteSheet(cr *C.cairo_t, cx, cy, size float64) bool {
 	h.spriteMu.Lock()
 	frames := h.sheetFrames[string(h.snapshot.Sprite)]
 	h.spriteMu.Unlock()
@@ -648,11 +971,11 @@ func (h *DesktopHost) drawSpriteSheet(cr *C.cairo_t, width, height float64) bool
 	spriteW := 192
 	spriteH := 208
 	frame := h.animationFrame % len(frames)
-	scale := math.Min(width/float64(spriteW), height/float64(spriteH))
+	scale := size / math.Max(float64(spriteW), float64(spriteH))
 	drawW := float64(spriteW) * scale
 	drawH := float64(spriteH) * scale
-	left := (width - drawW) * 0.5
-	top := (height - drawH) * 0.5
+	left := cx - drawW*0.5
+	top := cy - drawH*0.5
 	return C.gpet_draw_cached_pixbuf(cr, frames[frame], C.double(left), C.double(top), C.double(drawW), C.double(drawH)) == C.TRUE
 }
 
@@ -864,6 +1187,10 @@ func (h *DesktopHost) syncBubblePopover() {
 		y:      16,
 		width:  2,
 		height: 2,
+	}
+	if h.layerOverlay && h.petSize > 0 {
+		rect.x = C.int(math.Round(h.petX - 1))
+		rect.y = C.int(math.Round(h.petY - h.petSize*0.55))
 	}
 	C.gtk_popover_set_pointing_to((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)), &rect)
 	C.gpet_popover_set_offset((*C.GtkPopover)(unsafe.Pointer(h.bubblePopover)), 0, -8)
@@ -1237,6 +1564,14 @@ func gpetTick(userData C.gpointer) C.gboolean {
 	return C.G_SOURCE_REMOVE
 }
 
+//export gpetPrimaryPressed
+func gpetPrimaryPressed(gesture *C.GtkGestureClick, nPress C.int, x, y C.double, userData C.gpointer) {
+	_ = gesture
+	_ = nPress
+	host := hostFromUserData(userData)
+	host.OnPrimaryPress(float64(x), float64(y))
+}
+
 //export gpetPrimaryReleased
 func gpetPrimaryReleased(gesture *C.GtkGestureClick, nPress C.int, x, y C.double, userData C.gpointer) {
 	_ = gesture
@@ -1261,12 +1596,18 @@ func gpetDragBegin(gesture *C.GtkGestureDrag, startX, startY C.double, userData 
 	host.OnDragBegin(float64(startX), float64(startY), gesture)
 }
 
+//export gpetDragUpdate
+func gpetDragUpdate(gesture *C.GtkGestureDrag, offsetX, offsetY C.double, userData C.gpointer) {
+	_ = gesture
+	host := hostFromUserData(userData)
+	host.OnDragUpdate(float64(offsetX), float64(offsetY))
+}
+
 //export gpetDragEnd
 func gpetDragEnd(gesture *C.GtkGestureDrag, offsetX, offsetY C.double, userData C.gpointer) {
 	_ = gesture
-	_ = offsetY
 	host := hostFromUserData(userData)
-	host.OnDragEnd(float64(offsetX))
+	host.OnDragEnd(float64(offsetX), float64(offsetY))
 }
 
 //export gpetHostShutdown

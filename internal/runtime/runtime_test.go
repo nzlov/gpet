@@ -307,14 +307,19 @@ func TestUIClickIdleVsRunning(t *testing.T) {
 	}
 
 	runningClick := rt.Snapshot()
-	if runningClick.State != contracts.SpriteRunning {
-		t.Fatalf("running click state = %q, want running", runningClick.State)
+	if runningClick.State != contracts.SpriteWaving || runningClick.Emotion != contracts.SpriteJumping || !runningClick.Bubble.Visible {
+		t.Fatalf("running click snapshot = %+v, want waving jumping with bubble", runningClick)
 	}
 	if runningClick.Task.Status != contracts.TaskStatusRunning || runningClick.Task.Label != "Build" {
 		t.Fatalf("running click task = %+v, want running Build", runningClick.Task)
 	}
-	if runningClick.Sprite != "running" {
-		t.Fatalf("running click sprite = %q, want running", runningClick.Sprite)
+	if runningClick.Sprite != "waving" {
+		t.Fatalf("running click sprite = %q, want waving", runningClick.Sprite)
+	}
+	clock.Advance(2 * time.Second)
+	expiredClick := rt.Step()
+	if expiredClick.State != contracts.SpriteRunning || expiredClick.Sprite != "running" {
+		t.Fatalf("expired running click = state %q sprite %q, want running/running", expiredClick.State, expiredClick.Sprite)
 	}
 }
 
@@ -332,6 +337,19 @@ func TestUIDragSetsDirectionalSprites(t *testing.T) {
 	if got := rt.Snapshot().Sprite; got != "run_right" {
 		t.Fatalf("drag-right sprite = %q, want run_right", got)
 	}
+	sequence := rt.Snapshot().Sequence
+	if err := rt.Enqueue(message("drag-right-repeat", "", ActionUIDrag, map[string]any{"direction": "right"}, clock.Now().Add(time.Millisecond))); err != nil {
+		t.Fatalf("enqueue drag-right-repeat: %v", err)
+	}
+	if err := rt.ProcessNext(); err != nil {
+		t.Fatalf("process drag-right-repeat: %v", err)
+	}
+	if got := rt.Snapshot().Sprite; got != "run_right" {
+		t.Fatalf("drag-right-repeat sprite = %q, want run_right", got)
+	}
+	if got := rt.Snapshot().Sequence; got != sequence+2 {
+		t.Fatalf("drag-right-repeat sequence = %d, want %d", got, sequence+2)
+	}
 
 	if err := rt.Enqueue(message("drag-left", "", ActionUIDrag, map[string]any{"direction": "left"}, clock.Now().Add(time.Millisecond))); err != nil {
 		t.Fatalf("enqueue drag-left: %v", err)
@@ -341,6 +359,15 @@ func TestUIDragSetsDirectionalSprites(t *testing.T) {
 	}
 	if got := rt.Snapshot().Sprite; got != "run_left" {
 		t.Fatalf("drag-left sprite = %q, want run_left", got)
+	}
+	if err := rt.Enqueue(message("click-after-drag", "", ActionUIClick, nil, clock.Now().Add(2*time.Millisecond))); err != nil {
+		t.Fatalf("enqueue click-after-drag: %v", err)
+	}
+	if err := rt.ProcessNext(); err != nil {
+		t.Fatalf("process click-after-drag: %v", err)
+	}
+	if got := rt.Snapshot().Sprite; got != "waving" {
+		t.Fatalf("click-after-drag sprite = %q, want waving", got)
 	}
 	clock.Advance(defaultClickDuration)
 	if got := rt.Step().Sprite; got != "idle" {

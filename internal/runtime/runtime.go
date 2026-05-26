@@ -326,13 +326,10 @@ func (rt *Runtime) applyEmotionSet(message contracts.QueueMessage) error {
 }
 
 func (rt *Runtime) applyUIClick(message contracts.QueueMessage) error {
-	if rt.state == contracts.SpriteRunning || rt.task.Status == contracts.TaskStatusRunning {
-		rt.setEmotion(contracts.SpriteRunning)
-		return nil
-	}
+	rt.spritePreview = nil
 	rt.showBubble("你好", defaultClickDuration, func() {
 		rt.setBaseEmotion(contracts.SpriteIdle)
-		rt.setState(contracts.SpriteIdle)
+		rt.setState(rt.returnState())
 	}, false)
 	rt.setState(contracts.SpriteWaving)
 	rt.setBaseEmotion(contracts.SpriteJumping)
@@ -349,6 +346,10 @@ func (rt *Runtime) applyUIDrag(message contracts.QueueMessage) error {
 		sprite = contracts.SpriteRunRight
 	default:
 		return errors.New("ui.drag direction must be left or right")
+	}
+	if rt.spritePreview != nil && rt.sprite == sprite {
+		rt.spritePreview.expiresAt = rt.clock.Now().Add(defaultClickDuration)
+		return nil
 	}
 	rt.spritePreview = &spritePreview{
 		sprite:    sprite,

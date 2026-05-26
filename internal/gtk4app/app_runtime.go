@@ -98,6 +98,13 @@ func (a *RuntimeApp) Drag(direction string) (contracts.RuntimeSnapshot, error) {
 	return a.enqueueUI(gpetruntime.ActionUIDrag, map[string]any{"direction": direction})
 }
 
+func (a *RuntimeApp) PreviewSprite(sprite contracts.SpriteAction, duration time.Duration) (contracts.RuntimeSnapshot, error) {
+	return a.enqueueUI(gpetruntime.ActionStatePreview, map[string]any{
+		"sprite":     string(sprite),
+		"durationMs": int(duration / time.Millisecond),
+	})
+}
+
 func (a *RuntimeApp) SettingsSummary() SettingsSummary {
 	petPackPath := a.settings.PetPackPath
 	if petPackPath == "" {
