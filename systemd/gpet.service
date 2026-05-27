@@ -1,0 +1,13 @@
+[Unit]
+Description=gpet desktop pet
+Documentation=https://github.com/nzlov/gpet
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gpet
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target
